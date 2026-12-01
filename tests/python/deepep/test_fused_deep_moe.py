@@ -24,6 +24,21 @@ from utils import (
 torch_npu.npu.config.allow_internal_format = True
 FUSED_EVENT_PATTERNS = ("FusedDeepMoe",)
 
+
+def print_rank_timing_table(platform, stage_labels, rank_times_s):
+    columns = ("Rank", *stage_labels, "Baseline total", "Fused")
+    mean_times_s = [sum(values) / len(rank_times_s) for values in zip(*rank_times_s)]
+    rows = [columns]
+    for rank, times in enumerate([*rank_times_s, mean_times_s]):
+        label = str(rank) if rank < len(rank_times_s) else "mean"
+        rows.append((label, *(f"{time * 1e6:.2f}" for time in times)))
+
+    widths = [max(map(len, cells)) for cells in zip(*rows)]
+    lines = [" | ".join(cell.rjust(width) for cell, width in zip(row, widths)) for row in rows]
+    lines.insert(1, "-+-".join("-" * width for width in widths))
+    print(f"{platform} FusedDeepMoe timing (us)\n" + "\n".join(lines), flush=True)
+
+
 # A3 INT8
 
 GMM_TILE_N_DIM = 64
@@ -36,6 +51,7 @@ A3_BASELINE_SEQUENCE = (
     A3_GMM_EVENT,
     "MoeLowLatencyCombineV2",
 )
+A3_BASELINE_STAGE_LABELS = ("Dispatch", "GMM1", "DequantSwigluQuant", "GMM2", "Combine")
 
 
 def print_a3_summary(rank_results):
@@ -47,24 +63,20 @@ def print_a3_summary(rank_results):
         ("Output calc_diff", ".3e"),
         ("Recv count diff mean", ".2f"),
         ("Recv count diff max", ".0f"),
-        ("Baseline Dispatch (us)", ".2f"),
-        ("Baseline GMM1 (us)", ".2f"),
-        ("Baseline DequantSwigluQuant (us)", ".2f"),
-        ("Baseline GMM2 (us)", ".2f"),
-        ("Baseline Combine (us)", ".2f"),
-        ("Baseline total (us)", ".2f"),
-        ("Fused (us)", ".2f"),
     ]
 
     width = max(len(label) for label, _ in metrics)
     header = f"{'Metric':<{width}}" + "".join(
         f"  {f'Rank {rank}':>12}" for rank in range(len(rank_results))
     )
-    lines = ["A3 FusedDeepMoe summary", header, "-" * len(header)]
+    lines = ["A3 FusedDeepMoe accuracy", header, "-" * len(header)]
     for (label, spec), values in zip(metrics, zip(*rank_results)):
         cells = [format(value, spec) for value in values]
         lines.append(f"{label:<{width}}" + "".join(f"  {cell:>12}" for cell in cells))
     print("\n".join(lines), flush=True)
+    print_rank_timing_table(
+        "A3", A3_BASELINE_STAGE_LABELS, [row[len(metrics):] for row in rank_results]
+    )
 
 
 # ======================== Weight Initialization ========================
@@ -538,9 +550,9 @@ def check_a3_fused_moe(
             diff2,
             mean_recv_count_diff,
             max_recv_count_diff,
-            *(time * 1e6 for time in baseline_steps.mean(axis=0)),
-            baseline_times.mean() * 1e6,
-            fused_times.mean() * 1e6,
+            *baseline_steps.mean(axis=0),
+            baseline_times.mean(),
+            fused_times.mean(),
         ],
         dtype=torch.float32,
         device="npu",
@@ -627,7 +639,7 @@ SMALL_OP_EVENT_PATTERNS = (
     ),
     ("MoeDistributeCombineV2", "MoeDistributeCombineV3"),
 )
-SMALL_OP_EVENT_LABELS = ("dispatch", "gmm1", "swiglu", "requant", "gmm2", "combine")
+SMALL_OP_EVENT_LABELS = ("Dispatch", "GMM1", "SwiGLU", "Requant", "GMM2", "Combine")
 # Only the very first profiler warmup iteration gets this heavier burn-in.
 # The extra work is intentionally excluded from final statistics and only
 # exists to keep the device busy a bit longer before the profiled small-op
@@ -1241,68 +1253,6 @@ def summarize_profile_breakdown(step_durations_s) -> List[Tuple[float, float, fl
     ]
 
 
-def print_rank_skew_summary(gathered_small, gathered_small_breakdown, gathered_fused):
-    # This table is primarily a maintenance/debugging view. It keeps the
-    # per-rank stage averages together so rank-to-rank skew can be judged
-    # without manually correlating multiple profiler tables or traces.
-    small_tensor = torch.stack(gathered_small).cpu()
-    fused_tensor = (
-        torch.stack(gathered_fused).cpu() if gathered_fused is not None else None
-    )
-    breakdown_tensor = torch.stack(gathered_small_breakdown).cpu()
-
-    print("rank skew summary:", flush=True)
-    print(
-        "| Rank | Dispatch (us) | GMM1 (us) | SwiGLU (us) | Requant (us) | GMM2 (us) | Combine (us) | Small Total (us) | Fused (us) |",
-        flush=True,
-    )
-    print(
-        "|-----:|--------------:|----------:|------------:|-------------:|----------:|-------------:|-----------------:|-----------:|",
-        flush=True,
-    )
-
-    for rank_idx in range(len(gathered_small)):
-        breakdown_avg = breakdown_tensor[rank_idx, :, 0]
-        dispatch_avg = float(breakdown_avg[0].item())
-        gmm1_avg = float(breakdown_avg[1].item())
-        swiglu_avg = float(breakdown_avg[2].item())
-        requant_avg = float(breakdown_avg[3].item())
-        gmm2_avg = float(breakdown_avg[4].item())
-        combine_avg = float(breakdown_avg[5].item())
-        small_avg = float(small_tensor[rank_idx, 0].item())
-        fused_avg = (
-            float(fused_tensor[rank_idx, 0].item())
-            if fused_tensor is not None
-            else float("nan")
-        )
-        fused_text = f"{fused_avg * 1e6:.2f}" if fused_tensor is not None else "-"
-        print(
-            f"| {rank_idx:>4} | {dispatch_avg * 1e6:>13.2f} | {gmm1_avg * 1e6:>9.2f} | "
-            f"{swiglu_avg * 1e6:>11.2f} | {requant_avg * 1e6:>12.2f} | {gmm2_avg * 1e6:>9.2f} | "
-            f"{combine_avg * 1e6:>12.2f} | {small_avg * 1e6:>16.2f} | {fused_text:>10} |",
-            flush=True,
-        )
-
-    mean_breakdown_avg = breakdown_tensor[:, :, 0].mean(dim=0)
-    mean_small_avg = float(small_tensor[:, 0].mean().item())
-    mean_fused_avg = (
-        float(fused_tensor[:, 0].mean().item())
-        if fused_tensor is not None
-        else float("nan")
-    )
-    mean_fused_text = f"{mean_fused_avg * 1e6:.2f}" if fused_tensor is not None else "-"
-    print(
-        f"| {'mean':>4} | {float(mean_breakdown_avg[0].item()) * 1e6:>13.2f} | "
-        f"{float(mean_breakdown_avg[1].item()) * 1e6:>9.2f} | "
-        f"{float(mean_breakdown_avg[2].item()) * 1e6:>11.2f} | "
-        f"{float(mean_breakdown_avg[3].item()) * 1e6:>12.2f} | "
-        f"{float(mean_breakdown_avg[4].item()) * 1e6:>9.2f} | "
-        f"{float(mean_breakdown_avg[5].item()) * 1e6:>12.2f} | "
-        f"{mean_small_avg * 1e6:>16.2f} | {mean_fused_text:>10} |",
-        flush=True,
-    )
-
-
 def print_comm_overlap_rate(total_small_stats, total_fused_stats, mean_breakdown_stats):
     # Communication overlap rate is reported as a coarse derived metric using
     # mean-over-ranks averages:
@@ -1899,11 +1849,13 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         dist.all_gather(gathered_fused, fused_stats_tensor)
 
         if rank == 0:
-            total_small_stats = tuple(torch.stack(gathered_small).mean(dim=0).tolist())
-            total_fused_stats = tuple(torch.stack(gathered_fused).mean(dim=0).tolist())
+            small_by_rank = torch.stack(gathered_small)
+            breakdown_by_rank = torch.stack(gathered_small_breakdown)
+            fused_by_rank = torch.stack(gathered_fused)
+            total_small_stats = tuple(small_by_rank.mean(dim=0).tolist())
+            total_fused_stats = tuple(fused_by_rank.mean(dim=0).tolist())
             mean_breakdown_stats = [
-                tuple(row)
-                for row in torch.stack(gathered_small_breakdown).mean(dim=0).tolist()
+                tuple(row) for row in breakdown_by_rank.mean(dim=0).tolist()
             ]
             print("Profiled NPU op time:", flush=True)
             print_stats_table(
@@ -1919,8 +1871,12 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 f"delta_pct={(fused_time / small_time - 1) * 100:.2f}%",
                 flush=True,
             )
-            print_rank_skew_summary(
-                gathered_small, gathered_small_breakdown, gathered_fused
+            rank_times = torch.cat(
+                (breakdown_by_rank[:, :, 0], small_by_rank[:, :1], fused_by_rank[:, :1]),
+                dim=1,
+            )
+            print_rank_timing_table(
+                "A5", SMALL_OP_EVENT_LABELS, rank_times.cpu().tolist()
             )
             print_comm_overlap_rate(
                 total_small_stats, total_fused_stats, mean_breakdown_stats
