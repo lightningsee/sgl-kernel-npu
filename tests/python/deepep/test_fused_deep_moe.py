@@ -584,9 +584,9 @@ def check_a3_fused_moe(
 
     local_results = torch.tensor(
         [
-            *baseline_steps.mean(axis=0),
-            baseline_times.mean(),
-            fused_times.mean(),
+            *summarize_profile_breakdown(baseline_steps),
+            summarize_profile_durations(baseline_times),
+            summarize_profile_durations(fused_times),
         ],
         dtype=torch.float32,
         device="npu",
@@ -597,8 +597,13 @@ def check_a3_fused_moe(
     ]
     dist.all_gather(gathered_results, local_results)
     if rank == 0:
-        print_rank_timing_table(
-            "A3", A3_BASELINE_STAGE_LABELS, torch.stack(gathered_results).cpu().tolist()
+        results_by_rank = torch.stack(gathered_results)
+        print_profile_summary(
+            "A3",
+            A3_BASELINE_STAGE_LABELS,
+            results_by_rank[:, :-2],
+            results_by_rank[:, -2],
+            results_by_rank[:, -1],
         )
 
 
@@ -1317,42 +1322,67 @@ def print_comm_overlap_rate(total_small_stats, total_fused_stats, mean_breakdown
     )
 
 
-def format_stats_row(
-    name: str, stats_s: Tuple[float, float, float], ratio_pct: float = None
-) -> str:
-    avg_us, min_us, max_us = (value * 1e6 for value in stats_s)
-    ratio_str = "-" if ratio_pct is None else f"{ratio_pct:6.2f}%"
-    return f"| {name:<12} | {avg_us:>12.2f} | {min_us:>12.2f} | {max_us:>12.2f} | {ratio_str:>8} |"
-
-
 def print_stats_table(
     title: str, rows: List[Tuple[str, Tuple[float, float, float], float]]
 ):
-    print(title, flush=True)
-    print(
-        "| Stage        |    Avg (us) |    Min (us) |    Max (us) |  Share % |",
-        flush=True,
+    print_table(
+        title,
+        ("Stage", "Avg (us)", "Min (us)", "Max (us)", "Share %"),
+        [
+            (
+                name,
+                *(f"{value * 1e6:.2f}" for value in stats),
+                "-" if ratio is None else f"{ratio:.2f}%",
+            )
+            for name, stats, ratio in rows
+        ],
     )
-    print(
-        "|--------------|-------------:|-------------:|-------------:|---------:|",
-        flush=True,
-    )
-    for name, stats_s, ratio_pct in rows:
-        print(format_stats_row(name, stats_s, ratio_pct), flush=True)
 
 
 def build_small_rows(
     total_stats: Tuple[float, float, float],
     breakdown_stats: List[Tuple[float, float, float]],
+    *,
+    stage_labels=SMALL_OP_EVENT_LABELS,
 ) -> List[Tuple[str, Tuple[float, float, float], float]]:
     rows = []
-    for label, stats_tuple in zip(SMALL_OP_EVENT_LABELS, breakdown_stats):
+    for label, stats_tuple in zip(stage_labels, breakdown_stats):
         ratio_pct = (
             stats_tuple[0] / total_stats[0] * 100.0 if total_stats[0] > 0 else 0.0
         )
         rows.append((label, stats_tuple, ratio_pct))
     rows.append(("total", total_stats, 100.0))
     return rows
+
+
+def print_profile_summary(
+    platform, stage_labels, breakdown_by_rank, small_by_rank, fused_by_rank
+):
+    total_small_stats = tuple(small_by_rank.mean(dim=0).tolist())
+    total_fused_stats = tuple(fused_by_rank.mean(dim=0).tolist())
+    mean_breakdown_stats = [tuple(row) for row in breakdown_by_rank.mean(dim=0).tolist()]
+    print("Profiled NPU op time:", flush=True)
+    print_stats_table(
+        "small-op breakdown (mean over ranks):",
+        build_small_rows(total_small_stats, mean_breakdown_stats, stage_labels=stage_labels),
+    )
+    print_stats_table(
+        "fused buffer path (mean over ranks):", [("fused", total_fused_stats, 100.0)]
+    )
+    small_time, fused_time = total_small_stats[0], total_fused_stats[0]
+    if small_time > 0 and fused_time > 0:
+        print(
+            f"speedup={small_time / fused_time:.4f}x, "
+            f"delta_pct={(fused_time / small_time - 1) * 100:.2f}%",
+            flush=True,
+        )
+    else:
+        print("speedup=N/A, delta_pct=N/A", flush=True)
+    rank_times = torch.cat(
+        (breakdown_by_rank[:, :, 0], small_by_rank[:, :1], fused_by_rank[:, :1]), dim=1
+    )
+    print_rank_timing_table(platform, stage_labels, rank_times.cpu().tolist())
+    return total_small_stats, total_fused_stats, mean_breakdown_stats
 
 
 def print_per_rank_profile_tables(
@@ -1880,34 +1910,12 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         dist.all_gather(gathered_fused, fused_stats_tensor)
 
         if rank == 0:
-            small_by_rank = torch.stack(gathered_small)
-            breakdown_by_rank = torch.stack(gathered_small_breakdown)
-            fused_by_rank = torch.stack(gathered_fused)
-            total_small_stats = tuple(small_by_rank.mean(dim=0).tolist())
-            total_fused_stats = tuple(fused_by_rank.mean(dim=0).tolist())
-            mean_breakdown_stats = [
-                tuple(row) for row in breakdown_by_rank.mean(dim=0).tolist()
-            ]
-            print("Profiled NPU op time:", flush=True)
-            print_stats_table(
-                "small-op breakdown (mean over ranks):",
-                build_small_rows(total_small_stats, mean_breakdown_stats),
-            )
-            print_stats_table(
-                "fused buffer path (mean over ranks):", [("fused", total_fused_stats, 100.0)]
-            )
-            small_time, fused_time = total_small_stats[0], total_fused_stats[0]
-            print(
-                f"speedup={small_time / fused_time:.4f}x, "
-                f"delta_pct={(fused_time / small_time - 1) * 100:.2f}%",
-                flush=True,
-            )
-            rank_times = torch.cat(
-                (breakdown_by_rank[:, :, 0], small_by_rank[:, :1], fused_by_rank[:, :1]),
-                dim=1,
-            )
-            print_rank_timing_table(
-                "A5", SMALL_OP_EVENT_LABELS, rank_times.cpu().tolist()
+            total_small_stats, total_fused_stats, mean_breakdown_stats = print_profile_summary(
+                "A5",
+                SMALL_OP_EVENT_LABELS,
+                torch.stack(gathered_small_breakdown),
+                torch.stack(gathered_small),
+                torch.stack(gathered_fused),
             )
             print_comm_overlap_rate(
                 total_small_stats, total_fused_stats, mean_breakdown_stats
