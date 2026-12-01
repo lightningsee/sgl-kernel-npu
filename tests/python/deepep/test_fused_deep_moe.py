@@ -1,6 +1,7 @@
 """Check FusedDeepMoe against the A3 INT8 or A5 MX small-op baseline."""
 
 import argparse
+import math
 import os
 import random
 import traceback
@@ -26,17 +27,74 @@ FUSED_EVENT_PATTERNS = ("FusedDeepMoe",)
 
 
 def print_rank_timing_table(platform, stage_labels, rank_times_s):
-    columns = ("Rank", *stage_labels, "Baseline total", "Fused")
+    columns = ("Rank", *stage_labels, "Baseline total", "Fused total")
     mean_times_s = [sum(values) / len(rank_times_s) for values in zip(*rank_times_s)]
-    rows = [columns]
+    rows = []
     for rank, times in enumerate([*rank_times_s, mean_times_s]):
         label = str(rank) if rank < len(rank_times_s) else "mean"
         rows.append((label, *(f"{time * 1e6:.2f}" for time in times)))
+    print_table(f"{platform} small-op breakdown and fused total (per rank, us)", columns, rows)
 
+
+def print_table(title, columns, rows):
+    rows = [columns, *rows]
     widths = [max(map(len, cells)) for cells in zip(*rows)]
     lines = [" | ".join(cell.rjust(width) for cell, width in zip(row, widths)) for row in rows]
     lines.insert(1, "-+-".join("-" * width for width in widths))
-    print(f"{platform} FusedDeepMoe timing (us)\n" + "\n".join(lines), flush=True)
+    print(title + "\n" + "\n".join(lines), flush=True)
+
+
+def format_accuracy_metric(value):
+    return "N/A" if math.isnan(value) else f"{value:.3e}"
+
+
+def print_accuracy_tables(platform, rank_stats, *, situ=False):
+    error_labels = ("Abs diff mean", "Abs diff max", "Rel diff mean", "Rel diff max", "calc_diff")
+    magnitude_labels = ("Baseline abs mean", "Baseline abs max", "Fused abs mean", "Fused abs max")
+    error_end = len(error_labels)
+    magnitude_end = error_end + len(magnitude_labels)
+    error_values = [row[:error_end] for row in rank_stats]
+    if situ:
+        error_labels += ("Mismatch ratio",)
+        error_values = [[*values, row[-1]] for values, row in zip(error_values, rank_stats)]
+    column_max = [
+        max((value for value in values if not math.isnan(value)), default=math.nan)
+        for values in zip(*error_values)
+    ]
+    error_rows = [
+        (str(rank), *map(format_accuracy_metric, values))
+        for rank, values in enumerate(error_values)
+    ]
+    error_rows.append(("Column max", *map(format_accuracy_metric, column_max)))
+    print(f"{platform} FusedDeepMoe accuracy", flush=True)
+    print_table("Output error vs baseline", ("Rank", *error_labels), error_rows)
+    print_table(
+        "Output magnitude",
+        ("Rank", *magnitude_labels),
+        [
+            (str(rank), *map(format_accuracy_metric, row[error_end:magnitude_end]))
+            for rank, row in enumerate(rank_stats)
+        ],
+    )
+    print_table(
+        "Expert receive counts vs expected",
+        ("Rank", "Recv count diff mean", "Recv count diff max", "Check"),
+        [
+            (str(rank), f"{row[magnitude_end]:.2f}", f"{row[magnitude_end + 1]:.0f}", "PASS")
+            for rank, row in enumerate(rank_stats)
+        ],
+    )
+
+
+def gather_rank_accuracy(error_stats, magnitudes, count_mean, count_max, *extra):
+    local = torch.tensor(
+        [*error_stats, *magnitudes, count_mean, count_max, *extra],
+        dtype=torch.float32,
+        device="npu",
+    )
+    gathered = [torch.empty_like(local) for _ in range(dist.get_world_size())]
+    dist.all_gather(gathered, local)
+    return gathered
 
 
 # A3 INT8
@@ -52,31 +110,6 @@ A3_BASELINE_SEQUENCE = (
     "MoeLowLatencyCombineV2",
 )
 A3_BASELINE_STAGE_LABELS = ("Dispatch", "GMM1", "DequantSwigluQuant", "GMM2", "Combine")
-
-
-def print_a3_summary(rank_results):
-    metrics = [
-        ("Baseline output abs mean", ".3e"),
-        ("Fused output abs mean", ".3e"),
-        ("Output abs diff mean", ".3e"),
-        ("Output abs diff max", ".3e"),
-        ("Output calc_diff", ".3e"),
-        ("Recv count diff mean", ".2f"),
-        ("Recv count diff max", ".0f"),
-    ]
-
-    width = max(len(label) for label, _ in metrics)
-    header = f"{'Metric':<{width}}" + "".join(
-        f"  {f'Rank {rank}':>12}" for rank in range(len(rank_results))
-    )
-    lines = ["A3 FusedDeepMoe accuracy", header, "-" * len(header)]
-    for (label, spec), values in zip(metrics, zip(*rank_results)):
-        cells = [format(value, spec) for value in values]
-        lines.append(f"{label:<{width}}" + "".join(f"  {cell:>12}" for cell in cells))
-    print("\n".join(lines), flush=True)
-    print_rank_timing_table(
-        "A3", A3_BASELINE_STAGE_LABELS, [row[len(metrics):] for row in rank_results]
-    )
 
 
 # ======================== Weight Initialization ========================
@@ -441,11 +474,10 @@ def check_a3_fused_moe(
     )
 
     # ----- Compare Outputs -----
-    max_diff = torch.max(torch.abs(fused_output - baseline_output)).item()
-    avg_diff = torch.mean(torch.abs(fused_output - baseline_output)).item()
-    baseline_output_avg = torch.mean(torch.abs(baseline_output)).item()
-    fused_output_avg = torch.mean(torch.abs(fused_output)).item()
-    diff2 = calc_diff(fused_output, baseline_output)
+    output_diff = (fused_output - baseline_output).abs()
+    max_diff = output_diff.max().item()
+    avg_diff = output_diff.mean().item()
+    del output_diff
 
     assert avg_diff < 4e-4, (
         f"[Rank {rank}] output mismatch: mean abs diff={avg_diff}, max abs diff={max_diff}"
@@ -498,6 +530,15 @@ def check_a3_fused_moe(
         f"[Rank {rank}] recv count mismatch: mean={mean_recv_count_diff}, max={max_recv_count_diff}"
     )
 
+    error_stats, magnitudes = summarize_output_accuracy(
+        baseline_output.float().cpu(), fused_output.float().cpu()
+    )
+    gathered_accuracy = gather_rank_accuracy(
+        error_stats, magnitudes, mean_recv_count_diff, max_recv_count_diff
+    )
+    if rank == 0:
+        print_accuracy_tables("A3", torch.stack(gathered_accuracy).cpu().tolist())
+
     # ----- performance test -----
     dist.barrier()
     baseline_args = {
@@ -543,13 +584,6 @@ def check_a3_fused_moe(
 
     local_results = torch.tensor(
         [
-            baseline_output_avg,
-            fused_output_avg,
-            avg_diff,
-            max_diff,
-            diff2,
-            mean_recv_count_diff,
-            max_recv_count_diff,
             *baseline_steps.mean(axis=0),
             baseline_times.mean(),
             fused_times.mean(),
@@ -563,7 +597,9 @@ def check_a3_fused_moe(
     ]
     dist.all_gather(gathered_results, local_results)
     if rank == 0:
-        print_a3_summary(torch.stack(gathered_results).cpu().tolist())
+        print_rank_timing_table(
+            "A3", A3_BASELINE_STAGE_LABELS, torch.stack(gathered_results).cpu().tolist()
+        )
 
 
 # ======================== Distributed Entry ========================
@@ -596,19 +632,26 @@ def run_a3(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         num_qps_per_rank=use_experts // use_ranks if use_ranks > 0 else 1,
     )
 
-    check_a3_fused_moe(
-        num_tokens,
-        hidden,
-        moe_intermediate_size,
-        use_experts,
-        num_topk,
-        rank,
-        use_ranks,
-        buffer,
-        buffer2,
-        args,
-        seed=1,
-    )
+    try:
+        check_a3_fused_moe(
+            num_tokens,
+            hidden,
+            moe_intermediate_size,
+            use_experts,
+            num_topk,
+            rank,
+            use_ranks,
+            buffer,
+            buffer2,
+            args,
+            seed=1,
+        )
+    except Exception:
+        print(
+            f"[Rank {rank}] exception captured before finalize:\n{traceback.format_exc()}",
+            flush=True,
+        )
+        raise
 
     dist.barrier()
     dist.destroy_process_group()
@@ -1381,20 +1424,39 @@ def summarize_output_diff(
     # downcasts calc_diff's double arithmetic to FP32.
     reference_f = reference.float().cpu()
     actual_f = actual.float().cpu()
-    eps = 1e-8
-    reference_nozero = torch.where(reference_f == 0, eps, reference_f)
-    rel_diff = torch.abs(actual_f - reference_f) / torch.abs(reference_nozero)
+    _, rel_diff = output_errors(reference_f, actual_f)
     avg_diff = torch.mean(rel_diff).item()
     max_diff = torch.max(rel_diff).item()
     cosine_diff = calc_diff(reference_f, actual_f)
     return avg_diff, max_diff, cosine_diff
 
 
-def summarize_tensor_stats(tensor: torch.Tensor) -> Tuple[float, float]:
-    if tensor.numel() == 0:
-        return 0.0, 0.0
-    tensor_f = tensor.float()
-    return tensor_f.abs().max().item(), tensor_f.mean().item()
+def output_errors(reference, actual):
+    abs_error = (actual - reference).abs()
+    reference_abs = torch.where(reference == 0, 1e-8, reference.abs())
+    return abs_error, abs_error / reference_abs
+
+
+def summarize_output_accuracy(reference, actual):
+    """Summarize CPU FP32 outputs, with FP64 accumulation in calc_diff."""
+    if reference.numel() == 0:
+        return (math.nan,) * 5, (math.nan,) * 4
+    abs_error, rel_error = output_errors(reference, actual)
+    baseline_abs, fused_abs = reference.abs(), actual.abs()
+    error_stats = (
+        abs_error.mean().item(),
+        abs_error.max().item(),
+        rel_error.mean().item(),
+        rel_error.max().item(),
+        calc_diff(reference, actual),
+    )
+    magnitudes = (
+        baseline_abs.mean().item(),
+        baseline_abs.max().item(),
+        fused_abs.mean().item(),
+        fused_abs.max().item(),
+    )
+    return error_stats, magnitudes
 
 
 def get_round_robin_expert_counts(
@@ -1556,47 +1618,37 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         torch.testing.assert_close(small_counts, fused_counts)
         torch.testing.assert_close(fused_counts, expected_counts)
 
-        avg_diff, max_diff, cosine_diff = summarize_output_diff(
-            valid_small_output, valid_fused_output
-        )
-        mismatch_ratio = 0.0
-        if has_valid_tokens and args.activation == "situ":
-            small_cpu = valid_small_output.float().cpu()
-            fused_cpu = valid_fused_output.float().cpu()
+        small_cpu = valid_small_output.float().cpu()
+        fused_cpu = valid_fused_output.float().cpu()
+        error_stats, magnitudes = summarize_output_accuracy(small_cpu, fused_cpu)
+        is_situ = args.activation == "situ"
+        mismatch_ratio = math.nan
+        if has_valid_tokens and is_situ:
             abs_error = (small_cpu - fused_cpu).abs()
             tolerance = ACCURACY_ATOL + ACCURACY_RTOL * fused_cpu.abs()
             mismatch_ratio = (abs_error > tolerance).float().mean().item()
-        small_absmax, small_mean = summarize_tensor_stats(valid_small_output)
-        fused_absmax, fused_mean = summarize_tensor_stats(valid_fused_output)
-        diag_tensor = torch.tensor(
-            [
-                avg_diff,
-                max_diff,
-                cosine_diff,
-                small_absmax,
-                small_mean,
-                fused_absmax,
-                fused_mean,
-                float(has_valid_tokens),
-                mismatch_ratio,
-            ],
-            dtype=torch.float32,
-            device="npu",
+        del small_cpu, fused_cpu
+        recv_diff = (fused_counts - expected_counts).abs().float()
+        gathered_accuracy = gather_rank_accuracy(
+            error_stats,
+            magnitudes,
+            recv_diff.mean().item(),
+            recv_diff.max().item(),
+            *((mismatch_ratio,) if is_situ else ()),
         )
-        gathered_diag = [torch.empty_like(diag_tensor) for _ in range(world_size)]
-        dist.all_gather(gathered_diag, diag_tensor)
         gathered_fused_counts = [
             torch.empty_like(fused_counts) for _ in range(world_size)
         ]
         dist.all_gather(gathered_fused_counts, fused_counts)
         dist.barrier()
-        if args.activation == "situ":
+        if is_situ:
             # SiTU is composed from generic Tanh/Exp/Div ops in the baseline,
             # while the fused path uses AscendC intrinsics before MX
             # quantization. Check the standard quantized-output metric and
             # limit sparse values that cross a quantization boundary.
             quant_type = "fp4" if args.quant.startswith("fp4") else "fp8"
             diff_threshold = get_diff_threshold(quant_type)
+            cosine_diff = error_stats[-1]
             local_accuracy_failed = has_valid_tokens and (
                 cosine_diff >= diff_threshold
                 or mismatch_ratio > SITU_MAX_MISMATCH_RATIO
@@ -1625,31 +1677,10 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 rtol=ACCURACY_RTOL,
             )
         if rank == 0:
-            print_fused_counts_table(gathered_fused_counts)
-            gathered_diag_cpu = torch.stack(gathered_diag).cpu()
-            skipped_accuracy_ranks = [
-                idx
-                for idx in range(world_size)
-                if gathered_diag_cpu[idx, 7].item() == 0.0
-            ]
-            accuracy_summary = (
-                f"{args.activation} accuracy check passed. "
-                f"avg_diff={gathered_diag_cpu[:, 0].max().item():.6f}, "
-                f"max_diff={gathered_diag_cpu[:, 1].max().item():.6f}, "
-                f"calc_diff={gathered_diag_cpu[:, 2].max().item():.6f}"
+            print_accuracy_tables(
+                "A5", torch.stack(gathered_accuracy).cpu().tolist(), situ=is_situ
             )
-            if args.activation == "situ":
-                accuracy_summary += (
-                    f", mismatch_ratio=" f"{gathered_diag_cpu[:, 8].max().item():.8e}"
-                )
-            print(accuracy_summary, flush=True)
-            if skipped_accuracy_ranks:
-                print(
-                    "Skipped per-token accuracy comparison for zero-token ranks: "
-                    f"active_rank={args.single_active_rank}, "
-                    f"skipped_ranks={skipped_accuracy_ranks}",
-                    flush=True,
-                )
+            print_fused_counts_table(gathered_fused_counts)
 
         dist.barrier()
         if args.event_timing:
