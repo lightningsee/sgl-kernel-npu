@@ -470,7 +470,10 @@ def bench_kineto(
     trace_path: Optional[str] = None,
     barrier_comm_profiling: bool = False,
     num_kernels_per_period: int = 1,
+    *,
+    trace_callback=None,
 ):
+    """Profile a callable and optionally inspect the trace and statistics after capture."""
     # Profile
     suppress = suppress_stdout_stderr if suppress_kineto_output else empty_suppress
     with suppress():
@@ -507,10 +510,8 @@ def bench_kineto(
     # Return average kernel durations
     kernel_durations = []
     for kernel_name in kernel_names:
-        events = [event for event in profile_data if kernel_name in event["name"]]
-        assert len(events) > 0, f"Kernel '{kernel_name}' not found in trace"
-        events = sorted(events, key=lambda event: event["ts"])
-        durations = [event["dur"] / 1e6 for event in events]
+        durations = kineto_event_durations(profile_data, kernel_name)
+        assert durations, f"Kernel '{kernel_name}' not found in trace"
         if num_kernels_per_period > 1:
             assert len(durations) % num_kernels_per_period == 0
             num_kernel_patterns = len(durations) // num_kernels_per_period
@@ -529,9 +530,16 @@ def bench_kineto(
         prof.export_chrome_trace(trace_path)
 
     os.unlink(temp_path)
+    if trace_callback is not None:
+        trace_callback(profile_data, kernel_durations)
 
     # Return execution durations
     return kernel_durations if is_tuple else kernel_durations[0]
+
+
+def kineto_event_durations(events, kernel_name):
+    matches = [event for event in events if kernel_name in event["name"]]
+    return [event["dur"] / 1e6 for event in sorted(matches, key=lambda event: event["ts"])]
 
 
 def _load_chrome_trace_events(trace_path: Union[str, Path]):
@@ -603,40 +611,10 @@ def profile_npu_event_sequences(
 
     ordered_event_patterns = _normalize_event_patterns(ordered_event_patterns)
     discovered_names = sorted({event["name"] for event in events})
-    events = sorted(events, key=lambda event: event["ts"])
-
-    iteration_durations = []
-    iteration_event_names = []
-    iteration_step_durations = []
-    current_duration = 0.0
-    current_event_names = []
-    current_step_durations = []
-    current_pattern_idx = 0
-    expected_patterns = len(ordered_event_patterns)
-
-    for event in events:
-        name = event["name"]
-        if current_pattern_idx >= expected_patterns:
-            current_pattern_idx = 0
-            current_duration = 0.0
-            current_event_names = []
-            current_step_durations = []
-
-        candidates = ordered_event_patterns[current_pattern_idx]
-        if any(candidate in name for candidate in candidates):
-            event_duration = event["dur"] / 1e6
-            current_duration += event_duration
-            current_event_names.append(name)
-            current_step_durations.append(event_duration)
-            current_pattern_idx += 1
-            if current_pattern_idx == expected_patterns:
-                iteration_durations.append(current_duration)
-                iteration_event_names.append(tuple(current_event_names))
-                iteration_step_durations.append(tuple(current_step_durations))
-                current_duration = 0.0
-                current_event_names = []
-                current_step_durations = []
-                current_pattern_idx = 0
+    iteration_event_names, iteration_step_durations = match_npu_event_sequences(
+        events, ordered_event_patterns
+    )
+    iteration_durations = [sum(steps) for steps in iteration_step_durations]
 
     os.unlink(temp_path)
 
@@ -675,6 +653,26 @@ def profile_npu_event_sequences(
         step_durations,
         debug_info,
     )
+
+
+def match_npu_event_sequences(events, ordered_event_patterns):
+    """Match ordered stages in a captured trace and return event names and seconds."""
+    patterns = _normalize_event_patterns(ordered_event_patterns)
+    iteration_event_names = []
+    iteration_step_durations = []
+    names = []
+    durations = []
+    for event in sorted(events, key=lambda event: event["ts"]):
+        name = event["name"]
+        if any(candidate in name for candidate in patterns[len(names)]):
+            names.append(name)
+            durations.append(event["dur"] / 1e6)
+            if len(names) == len(patterns):
+                iteration_event_names.append(tuple(names))
+                iteration_step_durations.append(tuple(durations))
+                names = []
+                durations = []
+    return iteration_event_names, iteration_step_durations
 
 
 def hash_tensor(t: torch.Tensor):
