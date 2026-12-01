@@ -505,7 +505,7 @@ def bench_kineto(
     # which will cause problems with the json format, so here we use a random file name instead of creating a temporary file
     temp_path = Path(tempfile.gettempdir()) / f"trace_{uuid.uuid4().hex}.json"
     prof.export_chrome_trace(temp_path)
-    profile_data = json.loads(Path(temp_path).read_text())
+    profile_data = _load_chrome_trace_events(temp_path)
 
     # Return average kernel durations
     kernel_durations = []

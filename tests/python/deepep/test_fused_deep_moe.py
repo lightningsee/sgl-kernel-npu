@@ -1,6 +1,7 @@
 """Check FusedDeepMoe against the A3 INT8 or A5 MX small-op baseline."""
 
 import argparse
+import math
 import os
 import random
 import traceback
@@ -46,28 +47,17 @@ A3_BASELINE_SEQUENCE = (
 )
 
 
-def report_a3_baseline_timings(events, legacy_times, rank, num_tests):
+def get_a3_baseline_comparison(events, legacy_times, num_tests):
     ones, dispatch, gmm, activation, combine = legacy_times
     legacy_total = sum(legacy_times) + gmm
-    print(f"[Rank {rank}] baseline timing comparison (same trace, µs)", flush=True)
-    print(f"[Rank {rank}] legacy total={legacy_total * 1e6:.2f}", flush=True)
 
     gmm_durations = kineto_event_durations(events, A3_GMM_EVENT)
+    positional = sequence = (math.nan,) * 4
     if len(gmm_durations) == 2 * num_tests:
         gmm1 = sum(gmm_durations[::2]) / num_tests
         gmm2 = sum(gmm_durations[1::2]) / num_tests
         total = ones + dispatch + gmm1 + activation + gmm2 + combine
-        print(
-            f"[Rank {rank}] positional GMM1={gmm1 * 1e6:.2f} GMM2={gmm2 * 1e6:.2f} "
-            f"total={total * 1e6:.2f} delta={(total - legacy_total) * 1e6:+.2f}",
-            flush=True,
-        )
-    else:
-        print(
-            f"[Rank {rank}] positional unavailable: expected {2 * num_tests} GMM events, "
-            f"found {len(gmm_durations)}",
-            flush=True,
-        )
+        positional = (gmm1, gmm2, total, total - legacy_total)
 
     # Keep OnesLike on the legacy average. Batch setup can emit it too, so it
     # cannot reliably identify the start of a baseline invocation.
@@ -77,22 +67,54 @@ def report_a3_baseline_timings(events, legacy_times, rank, num_tests):
         for name in dict.fromkeys(A3_BASELINE_SEQUENCE)
     )
     expected_events = num_tests * len(A3_BASELINE_SEQUENCE)
-    if len(step_durations) != num_tests or matching_events != expected_events:
-        print(
-            f"[Rank {rank}] sequence unavailable: matched {len(step_durations)}/{num_tests} "
-            f"complete sequences and found {matching_events}/{expected_events} stage events",
-            flush=True,
-        )
-        return
-
-    gmm1 = sum(steps[1] for steps in step_durations) / num_tests
-    gmm2 = sum(steps[3] for steps in step_durations) / num_tests
-    total = ones + sum(sum(steps) for steps in step_durations) / num_tests
-    print(
-        f"[Rank {rank}] sequence GMM1={gmm1 * 1e6:.2f} GMM2={gmm2 * 1e6:.2f} "
-        f"total={total * 1e6:.2f} delta={(total - legacy_total) * 1e6:+.2f}",
-        flush=True,
+    if len(step_durations) == num_tests and matching_events == expected_events:
+        gmm1 = sum(steps[1] for steps in step_durations) / num_tests
+        gmm2 = sum(steps[3] for steps in step_durations) / num_tests
+        total = ones + sum(sum(steps) for steps in step_durations) / num_tests
+        sequence = (gmm1, gmm2, total, total - legacy_total)
+    return (
+        *(time * 1e6 for time in (*positional, *sequence)),
+        len(gmm_durations),
+        len(step_durations),
+        matching_events,
     )
+
+
+def print_a3_summary(rank_results, num_tests, compare_timing):
+    metrics = [
+        ("Baseline output abs mean", ".3e"),
+        ("Fused output abs mean", ".3e"),
+        ("Output abs diff mean", ".3e"),
+        ("Output abs diff max", ".3e"),
+        ("Output calc_diff", ".3e"),
+        ("Recv count diff mean", ".2f"),
+        ("Recv count diff max", ".0f"),
+        ("Legacy baseline (us)", ".2f"),
+        ("Fused (us)", ".2f"),
+    ]
+    if compare_timing:
+        for method in ("Positional", "Sequence"):
+            metrics.extend(
+                (f"{method} {label} (us)", ".2f")
+                for label in ("GMM1", "GMM2", "total", "delta vs legacy")
+            )
+        metrics.extend(
+            [
+                (f"GMM events (expected {2 * num_tests})", ".0f"),
+                (f"Sequences (expected {num_tests})", ".0f"),
+                (f"Stage events (expected {num_tests * len(A3_BASELINE_SEQUENCE)})", ".0f"),
+            ]
+        )
+
+    width = max(len(label) for label, _ in metrics)
+    header = f"{'Metric':<{width}}" + "".join(
+        f"  {f'Rank {rank}':>12}" for rank in range(len(rank_results))
+    )
+    lines = ["A3 FusedDeepMoe summary", header, "-" * len(header)]
+    for (label, spec), values in zip(metrics, zip(*rank_results)):
+        cells = ["N/A" if math.isnan(value) else format(value, spec) for value in values]
+        lines.append(f"{label:<{width}}" + "".join(f"  {cell:>12}" for cell in cells))
+    print("\n".join(lines), flush=True)
 
 
 # ======================== Weight Initialization ========================
@@ -463,13 +485,9 @@ def check_a3_fused_moe(
     fused_output_avg = torch.mean(torch.abs(fused_output)).item()
     diff2 = calc_diff(fused_output, baseline_output)
 
-    print(
-        f"[Rank {rank}] baseline_avg={baseline_output_avg:.6e}, diff2={diff2:.6e}, fused_avg={fused_output_avg:.6e}, "
-        f"max_diff={max_diff:.6e}, avg_diff={avg_diff:.6e}",
-        flush=True,
+    assert avg_diff < 4e-4, (
+        f"[Rank {rank}] output mismatch: mean abs diff={avg_diff}, max abs diff={max_diff}"
     )
-
-    assert avg_diff < 4e-4, f"[Rank {rank}] Mismatch detected! diff={avg_diff}"
 
     # ----- Compare Recv Count -----
     all_expert_token_counts = [
@@ -514,13 +532,9 @@ def check_a3_fused_moe(
 
     max_recv_count_diff = diff.max().item()
     mean_recv_count_diff = diff.mean().item()
-    print(
-        f"[Rank {rank}] Difference between base and fused recv_count -> max: {max_recv_count_diff}, mean: {mean_recv_count_diff}",
-        flush=True,
+    assert max_recv_count_diff < 1e-4, (
+        f"[Rank {rank}] recv count mismatch: mean={mean_recv_count_diff}, max={max_recv_count_diff}"
     )
-    assert (
-        max_recv_count_diff < 1e-4
-    ), f"[Rank {rank}] Mismatch detected! diff={max_recv_count_diff}"
 
     # ----- performance test -----
     dist.barrier()
@@ -552,18 +566,18 @@ def check_a3_fused_moe(
     }
 
     num_tests = 30
-    trace_callback = None
-    if args.compare_baseline_timing:
+    comparison = ()
 
-        def trace_callback(events, legacy_times):
-            report_a3_baseline_timings(events, legacy_times, rank, num_tests)
+    def trace_callback(events, legacy_times):
+        nonlocal comparison
+        comparison = get_a3_baseline_comparison(events, legacy_times, num_tests)
 
     baseline_time = bench_kineto(
         lambda: baseline_test(**baseline_args),
         A3_BASELINE_EVENTS,
         num_tests=num_tests,
         barrier_comm_profiling=True,
-        trace_callback=trace_callback,
+        trace_callback=trace_callback if args.compare_baseline_timing else None,
     )
     fused_moe_time = bench_kineto(
         lambda: buffer.fused_deep_moe(**fused_moe_args),
@@ -572,15 +586,30 @@ def check_a3_fused_moe(
     )
 
     # bench_kineto returns the mean per matching event. GMM1 and GMM2 share a name.
-    baseline_time_ = sum(baseline_time) + baseline_time[2]
-    print(
-        f"[Rank {rank}] baseline_time= {baseline_time_ * 1e6:.2f} us",
-        flush=True,
+    legacy_total = sum(baseline_time) + baseline_time[2]
+    local_results = torch.tensor(
+        [
+            baseline_output_avg,
+            fused_output_avg,
+            avg_diff,
+            max_diff,
+            diff2,
+            mean_recv_count_diff,
+            max_recv_count_diff,
+            legacy_total * 1e6,
+            fused_moe_time * 1e6,
+            *comparison,
+        ],
+        dtype=torch.float32,
+        device="npu",
     )
-    print(
-        f"[Rank {rank}] fused_moe_time= {fused_moe_time * 1e6:.2f} us",
-        flush=True,
-    )
+    # Gather after both profiling windows have closed.
+    gathered_results = [torch.empty_like(local_results) for _ in range(dist.get_world_size())]
+    dist.all_gather(gathered_results, local_results)
+    if rank == 0:
+        print_a3_summary(
+            torch.stack(gathered_results).cpu().tolist(), num_tests, args.compare_baseline_timing
+        )
 
 
 # ======================== Distributed Entry ========================
