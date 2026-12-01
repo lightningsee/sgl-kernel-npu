@@ -47,8 +47,11 @@ def print_a3_summary(rank_results):
         ("Output calc_diff", ".3e"),
         ("Recv count diff mean", ".2f"),
         ("Recv count diff max", ".0f"),
+        ("Baseline Dispatch (us)", ".2f"),
         ("Baseline GMM1 (us)", ".2f"),
+        ("Baseline DequantSwigluQuant (us)", ".2f"),
         ("Baseline GMM2 (us)", ".2f"),
+        ("Baseline Combine (us)", ".2f"),
         ("Baseline total (us)", ".2f"),
         ("Fused (us)", ".2f"),
     ]
@@ -526,7 +529,6 @@ def check_a3_fused_moe(
         barrier_comm_profiling=True,
     )
 
-    _, gmm1_time, _, gmm2_time, _ = baseline_steps.mean(axis=0)
     local_results = torch.tensor(
         [
             baseline_output_avg,
@@ -536,8 +538,7 @@ def check_a3_fused_moe(
             diff2,
             mean_recv_count_diff,
             max_recv_count_diff,
-            gmm1_time * 1e6,
-            gmm2_time * 1e6,
+            *(time * 1e6 for time in baseline_steps.mean(axis=0)),
             baseline_times.mean() * 1e6,
             fused_times.mean() * 1e6,
         ],
