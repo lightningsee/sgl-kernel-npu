@@ -323,8 +323,7 @@ def baseline_test(
         async_finish=not return_recv_hook,
         return_recv_hook=return_recv_hook,
     )
-    # handle[1] -> ep_recv_count
-    return hidden_states, handle[1]
+    return hidden_states, packed_recv_count
 
 
 # ======================== Main Test ========================
@@ -428,7 +427,10 @@ def check_a3_fused_moe(
     return_recv_hook = False
 
     topk_idx_dropped, topk_weights_dropped = topk_idx, topk_weights
-    if args.topk_drop_prob or args.topk_drop_col >= 0:
+    drop_enabled = args.topk_drop_prob > 0 or args.topk_drop_col >= 0
+    if drop_enabled:
+        # Enable the native per-route mask in this A3 test worker.
+        os.environ["MOE_ENABLE_TOPK_NEG_ONE"] = "1"
         drop_mask = torch.zeros_like(topk_idx, dtype=torch.bool)
         if args.topk_drop_prob:
             drop_mask = (
@@ -462,10 +464,10 @@ def check_a3_fused_moe(
         print(f"[Rank {rank}] num_tokens_per_expert: {num_tokens_per_expert.tolist()}")
 
     # ----- Baseline -----
-    baseline_output, _ = baseline_test(
+    baseline_output, baseline_recv_count = baseline_test(
         buffer2,
         x,
-        topk_idx,
+        topk_idx_dropped,
         token_capacity,
         num_experts,
         cumulative_local_expert_recv_stats,
@@ -481,7 +483,7 @@ def check_a3_fused_moe(
     fused_output, fused_ep_recv_count = buffer.fused_deep_moe(
         x,
         topk_idx_dropped,
-        topk_weights,
+        topk_weights_dropped,
         w13_f,
         w13s_f,
         w2_f,
@@ -528,12 +530,14 @@ def check_a3_fused_moe(
     end_expert = start_expert + experts_per_rank
 
     # shape [experts_per_rank * num_ranks]
-    expected_recv = transposed_base_prefix_sum[start_expert:end_expert].reshape(-1)
+    expected_recv_by_source = transposed_base_prefix_sum[start_expert:end_expert]
+    expected_recv = expected_recv_by_source.reshape(-1)
     fused_recv = fused_ep_recv_count
 
     if args.debug:
         print(f"expected_recv: {expected_recv}")
         print(f"fused_recv: {fused_recv}")
+        print(f"baseline_recv_count (per local expert): {baseline_recv_count}")
 
     diff = (expected_recv - fused_recv).abs()
     if args.debug:
@@ -547,6 +551,14 @@ def check_a3_fused_moe(
     assert max_recv_count_diff < 1e-4, (
         f"[Rank {rank}] recv count mismatch: mean={mean_recv_count_diff}, max={max_recv_count_diff}"
     )
+    if drop_enabled:
+        torch.testing.assert_close(
+            baseline_recv_count,
+            expected_recv_by_source.sum(dim=1, dtype=baseline_recv_count.dtype),
+            atol=0,
+            rtol=0,
+            msg=lambda message: f"[Rank {rank}] baseline recv count mismatch after drop\n{message}",
+        )
 
     error_stats, magnitudes = summarize_output_accuracy(
         baseline_output.float().cpu(), fused_output.float().cpu()
@@ -562,7 +574,7 @@ def check_a3_fused_moe(
     baseline_args = {
         "buffer": buffer2,
         "x": x,
-        "topk_idx": topk_idx,
+        "topk_idx": topk_idx_dropped,
         "token_capacity": token_capacity,
         "num_experts": num_experts,
         "cumulative_local_expert_recv_stats": cumulative_local_expert_recv_stats,
@@ -576,7 +588,7 @@ def check_a3_fused_moe(
     fused_moe_args = {
         "x": x,
         "topk_idx": topk_idx_dropped,
-        "topk_weights": topk_weights,
+        "topk_weights": topk_weights_dropped,
         "gmm1_permuted_weight": w13_f,
         "gmm1_permuted_weight_scale": w13s_f,
         "gmm2_weight": w2_f,
