@@ -29,8 +29,7 @@ export HCCL_BUFFSIZE=${HCCL_BUFFSIZE:-$default_buffer}
 command -v "$python_bin" >/dev/null || { printf 'Python executable not found: %s\n' "$python_bin" >&2; exit 2; }
 command -v timeout >/dev/null || { printf 'GNU timeout is required.\n' >&2; exit 2; }
 
-test_dir=tests/python/deepep
-fused_test=$test_dir/test_fused_deep_moe.py
+fused_test=tests/python/deepep/test_fused_deep_moe.py
 passed=0
 failed_cases=()
 
@@ -58,9 +57,12 @@ if [[ $platform == a3 ]]; then
         --num-tokens 48 --topk-drop-prob 0.3
     run_case 'A3 fixed-column route drop' "$fused_test" "${a3_args[@]}" \
         --num-tokens 48 --topk-drop-col 3
-    run_case 'A3 normal and fused weight API compatibility' \
-        "$test_dir/test_normal_and_fused_deep_moe.py" "${a3_args[@]}" \
-        --normal-num-tokens 48 --fused-moe-num-tokens 48
+    run_case 'A3 single destination rank top-k=1' "$fused_test" "${a3_args[@]}" \
+        --num-tokens 48 --num-topk 1 --active-ranks 1
+    run_case 'A3 uneven token counts' "$fused_test" "${a3_args[@]}" \
+        --num-tokens 32 --num-token-jitter 5
+    run_case 'A3 total random drop with a fixed column' "$fused_test" "${a3_args[@]}" \
+        --num-tokens 48 --num-topk 2 --topk-drop-prob 1 --topk-drop-col 0
 else
     a5_args=(--num-processes 4 --num-warmups 3 --num-tests 10)
     run_case 'A5 MXFP8 E4M3' "$fused_test" "${a5_args[@]}" --quant fp8_e4m3

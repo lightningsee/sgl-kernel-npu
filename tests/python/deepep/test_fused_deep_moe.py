@@ -24,6 +24,14 @@ from utils import (
 
 torch_npu.npu.config.allow_internal_format = True
 FUSED_EVENT_PATTERNS = ("FusedDeepMoe",)
+NUM_TOKEN_JITTER_SEED = 2026
+
+
+def get_jittered_num_tokens(num_tokens, jitter, rank):
+    if jitter == 0:
+        return num_tokens
+    rng = random.Random(NUM_TOKEN_JITTER_SEED + rank)
+    return max(1, min(256, num_tokens + rng.randint(-jitter, jitter)))
 
 
 def print_rank_timing_table(platform, stage_labels, rank_times_s):
@@ -242,7 +250,7 @@ def baseline_test(
     buffer,
     x,
     topk_idx,
-    num_tokens,
+    token_capacity,
     num_experts,
     cumulative_local_expert_recv_stats,
     return_recv_hook,
@@ -255,7 +263,7 @@ def baseline_test(
     hidden_states, packed_recv_count, handle, _, _ = buffer.low_latency_dispatch(
         x,
         topk_idx,
-        num_tokens,
+        token_capacity,
         num_experts,
         cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
         use_fp8=True,
@@ -331,6 +339,8 @@ def check_a3_fused_moe(
     buffer: Buffer,
     buffer2: Buffer,
     args: argparse.Namespace,
+    *,
+    token_capacity: int,
     seed: int = 0,
 ):
     torch.manual_seed(seed + rank)
@@ -430,6 +440,14 @@ def check_a3_fused_moe(
         # column is specified, keep that column dropped for every token.
         keep_col = int(args.topk_drop_col == 0)
         drop_mask[:, keep_col] &= ~drop_mask.all(dim=1)
+        if args.topk_drop_prob == 1:
+            assert drop_mask.sum(dim=1).eq(num_topk - 1).all().item(), (
+                f"[Rank {rank}] full random drop must leave exactly one route per token"
+            )
+            if args.topk_drop_col >= 0:
+                assert drop_mask[:, args.topk_drop_col].all().item(), (
+                    f"[Rank {rank}] full random drop restored the fixed drop column"
+                )
         topk_idx_dropped = topk_idx.masked_fill(drop_mask, -1)
         topk_weights_dropped = topk_weights.masked_fill(drop_mask, 0.0)
         if rank == 0:
@@ -448,7 +466,7 @@ def check_a3_fused_moe(
         buffer2,
         x,
         topk_idx,
-        num_tokens,
+        token_capacity,
         num_experts,
         cumulative_local_expert_recv_stats,
         return_recv_hook,
@@ -468,7 +486,7 @@ def check_a3_fused_moe(
         w13s_f,
         w2_f,
         w2s_f,
-        num_tokens,
+        token_capacity,
         num_experts,
         0,
     )
@@ -545,7 +563,7 @@ def check_a3_fused_moe(
         "buffer": buffer2,
         "x": x,
         "topk_idx": topk_idx,
-        "num_tokens": num_tokens,
+        "token_capacity": token_capacity,
         "num_experts": num_experts,
         "cumulative_local_expert_recv_stats": cumulative_local_expert_recv_stats,
         "return_recv_hook": return_recv_hook,
@@ -563,7 +581,7 @@ def check_a3_fused_moe(
         "gmm1_permuted_weight_scale": w13s_f,
         "gmm2_weight": w2_f,
         "gmm2_weight_scale": w2s_f,
-        "num_max_dispatch_tokens_per_rank": num_tokens,
+        "num_max_dispatch_tokens_per_rank": token_capacity,
         "num_experts": num_experts,
         "quant_mode": 0,
     }
@@ -618,11 +636,26 @@ def run_a3(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         args.hidden,
         args.moe_intermediate_size,
     )
+    token_capacity = num_tokens
+    if args.num_token_jitter:
+        # The seed and rank define all lengths without a new collective.
+        per_rank_num_tokens = [
+            get_jittered_num_tokens(num_tokens, args.num_token_jitter, source_rank)
+            for source_rank in range(num_ranks)
+        ]
+        num_tokens = per_rank_num_tokens[rank]
+        token_capacity = max(per_rank_num_tokens)
+        if rank == 0:
+            print(
+                f"A3 token jitter: per_rank_num_tokens={per_rank_num_tokens}, "
+                f"token_capacity={token_capacity}",
+                flush=True,
+            )
     num_topk, num_experts = args.num_topk, args.num_experts
     use_experts = num_experts if shared_expert_rank_num == 0 else (num_experts - 1)
     use_ranks = num_ranks - shared_expert_rank_num
     num_rdma_bytes = Buffer.get_low_latency_rdma_size_hint(
-        num_tokens, hidden, num_ranks, num_experts
+        token_capacity, hidden, num_ranks, num_experts
     )
     buffer = Buffer(
         group,
@@ -649,6 +682,7 @@ def run_a3(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             buffer,
             buffer2,
             args,
+            token_capacity=token_capacity,
             seed=1,
         )
     except Exception:
@@ -667,7 +701,6 @@ def run_a3(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 # A5 MX quantization is selected from the weight dtype. The API still
 # requires a quant_mode compatibility argument.
 FUSED_COMPAT_QUANT_MODE = 0
-NUM_TOKEN_JITTER_SEED = 2026
 SINGLE_ACTIVE_TOPK_SEED = 2026
 RANDOM_PROFILE_SEED = 2026
 
@@ -1518,17 +1551,9 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         buffer = Buffer(group_fused, low_latency_mode=True)
 
         if args.single_active_rank is not None:
-            token_delta = 0
             local_num_tokens = 1 if rank == args.single_active_rank else 0
         else:
-            if args.num_token_jitter > 0:
-                token_jitter_rng = random.Random(NUM_TOKEN_JITTER_SEED + rank)
-                token_delta = token_jitter_rng.randint(
-                    -args.num_token_jitter, args.num_token_jitter
-                )
-            else:
-                token_delta = 0
-            local_num_tokens = max(1, min(256, args.num_tokens + token_delta))
+            local_num_tokens = get_jittered_num_tokens(args.num_tokens, args.num_token_jitter, rank)
         local_num_tokens_tensor = torch.tensor(
             [local_num_tokens], dtype=torch.int64, device="npu"
         )
@@ -1992,12 +2017,6 @@ def add_a3_arguments(parser):
 
 def add_a5_arguments(parser):
     parser.add_argument(
-        "--num-token-jitter",
-        type=int,
-        default=0,
-        help="Optional per-rank symmetric integer jitter applied to --num-tokens before generating inputs.",
-    )
-    parser.add_argument(
         "--single-active-rank",
         type=int,
         help="Optional special-case mode: only this rank uses 1 real token and every other rank uses 0 tokens.",
@@ -2089,8 +2108,6 @@ def validate_a5_args(args, parser):
         parser.error("--num-topk must be in [1, min(--num-experts, 16)]")
     if not 1 <= args.num_tokens <= 256:
         parser.error("--num-tokens must be in [1, 256]")
-    if args.num_token_jitter < 0:
-        parser.error("--num-token-jitter must be non-negative")
     if args.single_active_rank is not None and args.num_token_jitter > 0:
         parser.error("--single-active-rank cannot be combined with --num-token-jitter")
     if not 512 <= args.hidden <= 8192:
@@ -2135,6 +2152,12 @@ def parse_args(argv=None):
         "--num-tokens", type=int, default=32 if is_a5 else 256, help="Tokens per rank"
     )
     parser.add_argument(
+        "--num-token-jitter",
+        type=int,
+        default=0,
+        help="Apply reproducible per-rank token-count jitter to --num-tokens (clamped to [1, 256]).",
+    )
+    parser.add_argument(
         "--hidden", type=int, default=7168, help="Input and output hidden size"
     )
     parser.add_argument(
@@ -2158,9 +2181,13 @@ def parse_args(argv=None):
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if not 1 <= args.num_topk <= args.num_experts:
         parser.error("--num-topk must be in [1, --num-experts]")
+    if args.num_token_jitter < 0:
+        parser.error("--num-token-jitter must be non-negative")
     if is_a5:
         validate_a5_args(args, parser)
     else:
+        if args.num_token_jitter and args.num_tokens > 256:
+            parser.error("--num-tokens must be at most 256 when using --num-token-jitter")
         if not 0 <= args.topk_drop_prob <= 1:
             parser.error("--topk-drop-prob must be in [0, 1]")
         if not -1 <= args.topk_drop_col < args.num_topk:
