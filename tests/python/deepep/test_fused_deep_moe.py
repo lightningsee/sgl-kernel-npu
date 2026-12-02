@@ -1301,22 +1301,20 @@ def summarize_profile_breakdown(step_durations_s) -> List[Tuple[float, float, fl
     ]
 
 
-def print_comm_overlap_rate(total_small_stats, total_fused_stats, mean_breakdown_stats):
+def print_comm_overlap_rate(small_time, fused_time, dispatch_avg, combine_avg):
     # Communication overlap rate is reported as a coarse derived metric using
     # mean-over-ranks averages:
     #   (small_total - fused_total) / (dispatch + combine)
     # It is intended for cross-run trend comparison rather than as a strict
     # micro-kernel efficiency metric.
-    dispatch_avg = mean_breakdown_stats[0][0]
-    combine_avg = mean_breakdown_stats[5][0]
     denom = dispatch_avg + combine_avg
     if denom <= 0:
         print("communication overlap rate: N/A (dispatch + combine <= 0)", flush=True)
         return
-    overlap_rate = (total_small_stats[0] - total_fused_stats[0]) / denom
+    overlap_rate = (small_time - fused_time) / denom
     print(
         "communication overlap rate: "
-        f"(({total_small_stats[0] * 1e6:.2f} - {total_fused_stats[0] * 1e6:.2f}) / "
+        f"(({small_time * 1e6:.2f} - {fused_time * 1e6:.2f}) / "
         f"({dispatch_avg * 1e6:.2f} + {combine_avg * 1e6:.2f})) = {overlap_rate:.4f}",
         flush=True,
     )
@@ -1382,7 +1380,12 @@ def print_profile_summary(
         (breakdown_by_rank[:, :, 0], small_by_rank[:, :1], fused_by_rank[:, :1]), dim=1
     )
     print_rank_timing_table(platform, stage_labels, rank_times.cpu().tolist())
-    return total_small_stats, total_fused_stats, mean_breakdown_stats
+    print_comm_overlap_rate(
+        small_time,
+        fused_time,
+        mean_breakdown_stats[stage_labels.index("Dispatch")][0],
+        mean_breakdown_stats[stage_labels.index("Combine")][0],
+    )
 
 
 def print_per_rank_profile_tables(
@@ -1910,15 +1913,12 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         dist.all_gather(gathered_fused, fused_stats_tensor)
 
         if rank == 0:
-            total_small_stats, total_fused_stats, mean_breakdown_stats = print_profile_summary(
+            print_profile_summary(
                 "A5",
                 SMALL_OP_EVENT_LABELS,
                 torch.stack(gathered_small_breakdown),
                 torch.stack(gathered_small),
                 torch.stack(gathered_fused),
-            )
-            print_comm_overlap_rate(
-                total_small_stats, total_fused_stats, mean_breakdown_stats
             )
             if args.single_active_rank is not None:
                 active_rank = args.single_active_rank
