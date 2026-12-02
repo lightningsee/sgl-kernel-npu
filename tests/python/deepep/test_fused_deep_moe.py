@@ -357,6 +357,8 @@ def check_a3_fused_moe(
     x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="npu")
 
     # ----- Routing(topk_idx) -----
+    valid_experts = None
+    num_candidate_experts = num_experts
     if args.active_ranks:
         try:
             active_ranks = [
@@ -368,6 +370,7 @@ def check_a3_fused_moe(
                 f"Must be a comma-separated list of integers, e.g., '0,1,3'."
             )
 
+        active_ranks = list(dict.fromkeys(active_ranks))
         if any(r < 0 or r >= num_ranks for r in active_ranks):
             raise ValueError(
                 f"Invalid rank in --active-ranks: {active_ranks}. "
@@ -380,6 +383,12 @@ def check_a3_fused_moe(
             )
 
         experts_per_rank = num_experts // num_ranks
+        num_candidate_experts = experts_per_rank * len(active_ranks)
+        if num_topk > num_candidate_experts:
+            raise ValueError(
+                f"--num-topk={num_topk} exceeds the {num_candidate_experts} "
+                f"eligible experts on --active-ranks={active_ranks}."
+            )
         valid_experts = torch.cat(
             [
                 torch.arange(
@@ -388,23 +397,18 @@ def check_a3_fused_moe(
                 for r in active_ranks
             ]
         )
-        # Randomly sample experts from active ranks only
-        topk_idx = valid_experts[
-            torch.randint(0, len(valid_experts), (num_tokens, num_topk), device="npu")
-        ]
         if rank == 0:
             print(
-                f"[config] active_ranks={active_ranks}, valid_experts={len(valid_experts)}",
+                f"[config] active_ranks={active_ranks}, valid_experts={num_candidate_experts}",
                 flush=True,
             )
-    else:
-        scores = (
-            torch.randn(
-                (num_tokens, num_experts), dtype=torch.float32, device="npu"
-            ).abs()
-            + 1
-        )
-        topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=True)[1]
+
+    scores = torch.randn(
+        (num_tokens, num_candidate_experts), dtype=torch.float32, device="npu"
+    )
+    topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=True).indices
+    if valid_experts is not None:
+        topk_idx = valid_experts[topk_idx]
 
     # ----- Weights -----
     (w13, w13_scale, w2, w2_scale), (w13_f, w13s_f, w2_f, w2s_f) = prepare_all_weights(
@@ -2002,7 +2006,10 @@ def add_a3_arguments(parser):
         "--active-ranks",
         type=str,
         default="",
-        help='Comma-separated list of ranks that will receive tokens. Example: "0,1,3". If empty, all ranks may receive tokens.',
+        help=(
+            'Comma-separated ranks that will receive tokens, e.g. "0,1,3". '
+            "Repeated ranks count once. If empty, all ranks may receive tokens."
+        ),
     )
     parser.add_argument(
         "--topk-drop-prob",

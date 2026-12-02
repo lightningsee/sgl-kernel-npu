@@ -59,6 +59,8 @@ if [[ $platform == a3 ]]; then
         --num-tokens 48 --topk-drop-col 3
     run_case 'A3 single destination rank top-k=1' "$fused_test" "${a3_args[@]}" \
         --num-tokens 48 --num-topk 1 --active-ranks 1
+    run_case 'A3 distinct experts on selected destination ranks' "$fused_test" "${a3_args[@]}" \
+        --num-tokens 48 --num-topk 4 --active-ranks 0,0,2
     run_case 'A3 uneven token counts' "$fused_test" "${a3_args[@]}" \
         --num-tokens 32 --num-token-jitter 5
     run_case 'A3 total random drop with a fixed column' "$fused_test" "${a3_args[@]}" \
