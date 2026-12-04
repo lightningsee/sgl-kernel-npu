@@ -428,8 +428,20 @@ def test_main(
                 )
 
     def test_correctness():
+        valid_routes = topk_idx != -1
+        valid_tokens = valid_routes.any(dim=1)
+        diff_threshold = get_diff_threshold("bf16")
         for current_x in filter(lambda elem: elem is not None, (x_pure_rand, x)):
             x_tag = "x_pure_rand" if current_x is x_pure_rand else "x"
+            current_weights = (
+                topk_weights_pure_rand if current_x is x_pure_rand else topk_weights
+            )
+            # Experts return their inputs. Build the reference from the source data
+            # before dispatch so it does not depend on the returned handle.
+            weight_sum = current_weights.masked_fill(~valid_routes, 0).sum(
+                dim=1, keepdim=True
+            )
+            golden = current_x.float() * weight_sum
             if local_rank == 0:
                 print(
                     f"[testing] Running with BF16, with top-k {num_topk} ...",
@@ -448,9 +460,7 @@ def test_main(
                 "num_tokens_per_expert": num_tokens_per_expert,
                 "config": dispatch_config,
                 "topk_idx": topk_idx,
-                "topk_weights": (
-                    topk_weights_pure_rand if current_x is x_pure_rand else topk_weights
-                ),
+                "topk_weights": current_weights,
             }
 
             (
@@ -512,20 +522,19 @@ def test_main(
                 with open(f"/tmp/rank{rank}_combine_err.log", "w", encoding="utf-8") as err_file:
                     err_file.write(tb)
                 raise
-            check_x = combined_x.float()
-            ref_x = x_pure_rand if current_x is x_pure_rand else x
-            mask = ~torch.all(topk_idx == -1, dim=1)
-            desire_x = ref_x * handle[topk_weights_idx].masked_fill(
-                topk_idx == -1, 0
-            ).sum(dim=1).view(-1, 1)
-            diff = calc_diff(check_x[mask], desire_x[mask])
+            diff = calc_diff(
+                combined_x.float()[valid_tokens], golden[valid_tokens]
+            )
             log_rank(
                 rank,
                 "correctness",
                 f"combine done, data={x_tag}, combined_x.shape={tuple(combined_x.shape)}, "
-                f"diff={diff:.6f}, threshold={get_diff_threshold('bf16')}",
+                f"diff={diff:.6f}, threshold={diff_threshold}",
             )
-            assert diff < get_diff_threshold("bf16")
+            assert diff < diff_threshold, (
+                f"Rank {rank} combine differs from the input golden for {x_tag}: "
+                f"diff={diff}, threshold={diff_threshold}"
+            )
 
             log_rank(rank, "correctness", f"passed, data={x_tag}")
         if local_rank == 0:
