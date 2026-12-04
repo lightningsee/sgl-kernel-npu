@@ -66,6 +66,31 @@ bool Shape2D(const gert::StorageShape *shape, int64_t &d0, int64_t &d1)
     return d0 >= 0 && d1 > 0;
 }
 
+// OP_LOGE from this tiling never lands in the collected logs, so a rejected
+// check is invisible. Record one line per failure with the exact source line
+// and condition, plus one line when tiling returns successfully.
+void TilingReport(const char *kind, int64_t rank, int line, uint64_t value, const char *cond)
+{
+    if (std::FILE *probe = std::fopen("/tmp/deepep_tiling_stage.log", "a")) {
+        std::fprintf(probe, "[tiling-%s] rank=%lld line=%d value=%llu cond=%s\n", kind, static_cast<long long>(rank),
+                     line, static_cast<unsigned long long>(value), cond == nullptr ? "" : cond);
+        std::fclose(probe);
+    }
+}
+
+// Shadow the framework macro in this translation unit only: same behaviour, but
+// a rejected check reports its line number instead of vanishing into OP_LOGE.
+// The framework semantics are "fail when cond holds", not "fail when cond is false".
+#undef OP_TILING_CHECK
+#define OP_TILING_CHECK(cond, log, ...)                      \
+    do {                                                     \
+        if (cond) {                                          \
+            TilingReport("fail", rank, __LINE__, 0U, #cond);  \
+            log;                                             \
+            __VA_ARGS__;                                     \
+        }                                                    \
+    } while (0)
+
 void ConfigureMc2(CamMoeCombineNormalLayeredTilingData *data, const std::string &epGroup, const std::string &tpGroup,
                   bool crossServer)
 {
@@ -89,6 +114,8 @@ namespace optiling {
 static ge::graphStatus CamMoeCombineNormalLayeredTiling(gert::TilingContext *context)
 {
     const char *node = context->GetNodeName();
+    // Declared before the checks: the shadowed OP_TILING_CHECK reports the rank.
+    const int64_t rank = Attr(context, ATTR_EP_RANK);
     auto *data = context->GetTilingData<CamMoeCombineNormalLayeredTilingData>();
     auto *roceContextDesc = context->GetInputDesc(ROCE_CONTEXT_INDEX);
     auto *recvDesc = context->GetInputDesc(RECV_X_INDEX);
@@ -106,7 +133,6 @@ static ge::graphStatus CamMoeCombineNormalLayeredTiling(gert::TilingContext *con
                     OP_LOGE(node, "layered_plan must contain PlanHeader"), return GRAPH_FAILED);
 
     const int64_t world = Attr(context, ATTR_EP_WORLD);
-    const int64_t rank = Attr(context, ATTR_EP_RANK);
     const int64_t experts = Attr(context, ATTR_EXPERTS);
     const int64_t ranksPerServer = Attr(context, ATTR_RANKS_PER_SERVER);
     const int64_t topk = Attr(context, ATTR_TOPK);
@@ -114,6 +140,22 @@ static ge::graphStatus CamMoeCombineNormalLayeredTiling(gert::TilingContext *con
     const int64_t ownerCapacity = Attr(context, ATTR_OWNER_CAPACITY);
     const int64_t invocationId = Attr(context, ATTR_INVOCATION_ID);
     const int64_t windowCapacity = Attr(context, ATTR_WINDOW_CAPACITY);
+    // OP_LOGE from this function never shows up in the collected logs, so it is
+    // impossible to tell "tiling not called" from "tiling rejected an attr".
+    // Record the entry attrs to a fixed file: a missing line means the tiling
+    // entry point was never reached.
+    if (std::FILE *probe = std::fopen("/tmp/deepep_tiling_probe.log", "a")) {
+        std::fprintf(probe,
+                     "[tiling] rank=%lld world=%lld experts=%lld rps=%lld topk=%lld maxBs=%lld owner=%lld inv=%lld "
+                     "win=%lld rows=%lld outRows=%lld hidden=%lld\n",
+                     static_cast<long long>(rank), static_cast<long long>(world), static_cast<long long>(experts),
+                     static_cast<long long>(ranksPerServer), static_cast<long long>(topk),
+                     static_cast<long long>(maxBs), static_cast<long long>(ownerCapacity),
+                     static_cast<long long>(invocationId), static_cast<long long>(windowCapacity),
+                     static_cast<long long>(rows), static_cast<long long>(outRows),
+                     static_cast<long long>(hidden));
+        std::fclose(probe);
+    }
 #ifdef __DAV_C310__
     OP_TILING_CHECK(windowCapacity <= 0, OP_LOGE(node, "normal-layered combine requires registered window capacity"),
                     return GRAPH_FAILED);
@@ -240,6 +282,7 @@ static ge::graphStatus CamMoeCombineNormalLayeredTiling(gert::TilingContext *con
     OP_TILING_CHECK(epGroup == nullptr || tpGroup == nullptr, OP_LOGE(node, "communication group missing"),
                     return GRAPH_FAILED);
     ConfigureMc2(data, std::string(epGroup), std::string(tpGroup), l.serverNum > 1U);
+    TilingReport("milestone", rank, __LINE__, l.serverNum, "mc2");
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint64_t aiv = platform.GetCoreNumAiv();
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, l.totalUbSize);
@@ -289,6 +332,7 @@ static ge::graphStatus CamMoeCombineNormalLayeredTiling(gert::TilingContext *con
     context->SetBlockDim(platform.CalcTschBlockDim(aiv, 0, aiv));
     context->SetScheduleMode(1);
     context->SetTilingKey(13000U);
+    TilingReport("ok", rank, __LINE__, workspace[0], nullptr);
     return GRAPH_SUCCESS;
 }
 

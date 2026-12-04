@@ -14,6 +14,15 @@ namespace CamMoeLayered {
 
 using namespace AscendC;
 
+// Cross-node SQ credit trace. Every >=512B post from AIV0/1 prints one
+// "[ln] sq" line; in dispatch that is hundreds of lines per rank and it pushes
+// the stage markers (s3/s4/drain/stall/drained) out of the small per-core
+// printf ring buffer, which is why a stuck dispatch looked silent. Off by
+// default: "[ln] sqtimeout" still names a stalled QP when the wait gives up.
+#ifndef DEEPEP_LAYERED_TX_VERBOSE
+#define DEEPEP_LAYERED_TX_VERBOSE 0
+#endif
+
 // 910_93 uses the same data plane as A5: tiling declares AlltoAll with
 // AIV_ENGINE and aclnn selects the MTE server, so HCCL builds the AIV engine
 // context and publishes the AiRMA QP/SQ/mem-key table in
@@ -203,7 +212,7 @@ public:
         // Debug: this line is reached only after the SQ entry wait returned, so
         // a large dispatch post with a "[ln] qpa" line but no matching "[ln] sq"
         // line was blocked waiting for SQ credits (the NIC stopped consuming).
-        if (GetBlockIdx() < 2U && bytes >= 512U) {
+        if (DEEPEP_LAYERED_TX_VERBOSE && GetBlockIdx() < 2U && bytes >= 512U) {
             printf("[ln] sq aiv=%u dst=%u head=%x tail=%x depth=%x bytes=%u\n",
                    static_cast<uint32_t>(GetBlockIdx()), dstRank, static_cast<uint32_t>(head),
                    static_cast<uint32_t>(*tailAddr), static_cast<uint32_t>(qp->depth), bytes);
@@ -466,12 +475,24 @@ public:
         while (true) {
             cacheReadInvalidate((__gm__ uint8_t *)tail, sizeof(uint32_t));
             const uint32_t completed = *tail;
-            if (completed == submitted) return true;
+            // The completion index only moves forward. Compare with a signed
+            // difference: a snapshot taken before the last post lands would
+            // otherwise wait for that exact value forever, even though the NIC
+            // already moved past it.
+            if (static_cast<int32_t>(completed - submitted) >= 0) return true;
             if ((++polls % (1U << 18U)) == 0U) {
                 printf("[ln] drainwait rank=%u dst=%u aiv=%u head=%x tail=%x\n", rankId_, dstRank,
                        static_cast<uint32_t>(GetBlockIdx()), submitted, completed);
             }
-            if (timeoutCycles != 0U && AscendC::GetSystemCycle() - start > timeoutCycles) return false;
+            if (timeoutCycles != 0U && AscendC::GetSystemCycle() - start > timeoutCycles) {
+                // Silent by design until now: a stalled QP only surfaced as the
+                // caller's 30-50s hang. Name the submission/completion counters
+                // so the gap (head - tail) shows how many WQEs never completed.
+                printf("[ln] draintimeout aiv=%u rank=%u dst=%u h=%x t=%x d=%x\n",
+                       static_cast<uint32_t>(GetBlockIdx()), rankId_, dstRank, static_cast<uint32_t>(submitted),
+                       static_cast<uint32_t>(*tail), static_cast<uint32_t>(qp->depth));
+                return false;
+            }
         }
 #else
         (void)timeoutCycles;
