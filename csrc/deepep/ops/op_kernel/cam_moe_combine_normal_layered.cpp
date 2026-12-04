@@ -87,9 +87,13 @@ public:
         CXLOG("[ln] cx c2 aiv=%u\n", static_cast<uint32_t>(GetBlockIdx()));
         if (GetBlockIdx() == 0U) {  // 全卡barrier
             PublishOwnerReady();
+            CXLOG("[ln] cx c2p rank=%u epochLo=%u\n", info_.epRankId, static_cast<uint32_t>(epoch_));
             WaitOwnerReady();
+            CXLOG("[ln] cx c2o rank=%u epochLo=%u\n", info_.epRankId, static_cast<uint32_t>(epoch_));
             PublishServerReady();
+            CXLOG("[ln] cx c2s rank=%u epochLo=%u\n", info_.epRankId, static_cast<uint32_t>(epoch_));
             WaitServerReady();
+            CXLOG("[ln] cx c2r rank=%u epochLo=%u\n", info_.epRankId, static_cast<uint32_t>(epoch_));
         }
         SyncAll<true>();
         CXLOG("[ln] cx c3 aiv=%u\n", static_cast<uint32_t>(GetBlockIdx()));
@@ -140,16 +144,14 @@ private:
             if (seen == Expected(phase)) {
                 break;
             }
-            // One probe per core: a mismatch here is what turns into a 30-50s
-            // silent stall (runtime reports it as a vector core exception), so
-            // name the lane and both values before giving up on the trace.
-            if (polls == (1U << 20U)) {
-                CXLOG("[ln] cx wait aiv=%u off=%x seen=%x.%x expect=%x.%x\n", static_cast<uint32_t>(GetBlockIdx()),
-                      static_cast<uint32_t>(offset), static_cast<uint32_t>(seen >> 32U),
-                      static_cast<uint32_t>(seen), static_cast<uint32_t>(Expected(phase) >> 32U),
-                      static_cast<uint32_t>(Expected(phase)));
+            // Repeat the probe so a prolonged wait remains visible in the device log.
+            if ((++polls % (1U << 18U)) == 0U) {
+                const uint64_t expected = Expected(phase);
+                CXLOG("[ln] cx wait rank=%u aiv=%u phase=%u off=%x seen=%x.%x expect=%x.%x\n", info_.epRankId,
+                      static_cast<uint32_t>(GetBlockIdx()), static_cast<uint32_t>(phase), static_cast<uint32_t>(offset),
+                      static_cast<uint32_t>(seen >> 32U), static_cast<uint32_t>(seen),
+                      static_cast<uint32_t>(expected >> 32U), static_cast<uint32_t>(expected));
             }
-            ++polls;
             AscendC::GetSystemCycle();
         }
     }

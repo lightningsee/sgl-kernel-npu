@@ -1,4 +1,4 @@
-# A3 双节点: 节点内 16 卡走 HCCS, 跨节点先聚合再经 RoCE 发往对端
+# A3 双节点: 节点内走 HCCS，跨节点走 RoCE。默认每节点 16 卡。
 # 用法: 先在节点 0 执行 bash run_test_internode_a3.sh, 再在节点 1 执行同一条命令
 # 也支持由外部注入: RANK0_IP=<主节点IP> bash run_test_internode_a3.sh
 RANK0_IP="${RANK0_IP:-}"
@@ -16,12 +16,21 @@ cd "$script_dir" || exit
 #   HCCL_BUFFSIZE=8192 bash run_test_internode_a3.sh
 #   bash run_test_internode_a3.sh --hccl-buffer 8192
 HCCL_BUFFER_MB=""
+num_processes=16
 python_args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -b|--hccl-buffer)
       HCCL_BUFFER_MB="${2:?--hccl-buffer 需要 MB 数值}"
       shift 2
+      ;;
+    --num-processes)
+      num_processes="${2:?--num-processes requires 2 or 16}"
+      shift 2
+      ;;
+    --num-processes=*)
+      num_processes="${1#*=}"
+      shift
       ;;
     *)
       python_args+=("$1")
@@ -30,7 +39,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-export WORLD_SIZE=2                # 节点数(不是总进程数), 总 rank = 2 * 16
+case "$num_processes" in
+  2|16) ;;
+  *) echo "--num-processes must be 2 or 16, got $num_processes" >&2; exit 2 ;;
+esac
+
+export WORLD_SIZE=2                # 节点数
 # 分层模式窗口需求(见 ops2/op_kernel/moe_distribute_dispatch_v2_layered.h)：
 #   winSizeMin = moeExpertNum * bs * (h*2 + k*4*3) + 800MB(RDMA) + IPC
 # 4096 tokens / 256 experts / h=7168 / k=8 时窗口需求约 1~2GB，默认取 2048MB；
@@ -38,16 +52,16 @@ export WORLD_SIZE=2                # 节点数(不是总进程数), 总 rank = 2
 # "The HCCL_BUFFSIZE is xxxMB, the min value should be xxxxMB" 断言。
 export HCCL_BUFFSIZE=${HCCL_BUFFSIZE:-${HCCL_BUFFER_MB:-2048}}
 export DEEPEP_HCCL_BUFFSIZE=${DEEPEP_HCCL_BUFFSIZE:-${HCCL_BUFFSIZE}}
-echo "[config] HCCL_BUFFSIZE=${HCCL_BUFFSIZE}MB"
+echo "[config] HCCL_BUFFSIZE=${HCCL_BUFFSIZE}MB num_processes=${num_processes}"
 export HCCL_INTRA_PCIE_ENABLE=0     # A3 关闭 A2 的分层 PCIe 通信
 export HCCL_INTRA_ROCE_ENABLE=1     # A3 跨节点走 RoCE
 export DEEPEp_BAREMETAL=1           # 裸机模式: 跳过 K8s 主节点发现
 
-# A3 分层通信: 节点内 16 卡先经 HCCS 聚合, 再经 RoCE 发到对端, 最后经 HCCS 送到目标专家
+# A3 分层通信: 节点内先经 HCCS 聚合, 再经 RoCE 发到对端, 最后经 HCCS 送到目标专家
 # 置 1 时依赖 CANN >= 9.2.0; 置 0 则回退到 HCCL 全互联(CamMoeDispatchNormal)
 LAYERED=1
 if [ "${LAYERED}" = "1" ]; then
-  export DEEPEP_LAYERED_RANKS_PER_SERVER=16
+  export DEEPEP_LAYERED_RANKS_PER_SERVER="$num_processes"
   export DEEPEP_LAYERED_PROTOCAL=roce
 fi
 
@@ -73,4 +87,4 @@ else
   export RANK=1
 fi
 
-python test_internode_a3.py --num-processes 16 "${python_args[@]}"
+python test_internode_a3.py --num-processes "$num_processes" "${python_args[@]}"

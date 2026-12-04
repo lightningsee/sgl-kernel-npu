@@ -9,6 +9,7 @@
 # 只要求先跑通, 需要放大时显式传参:
 #   RANK=0 ./scripts/run_a3_layered.sh --num-tokens 2048 --hccl-buffer 2048
 #   RANK=0 NUM_TOKENS=2048 HCCL_BUFFSIZE=2048 ./scripts/run_a3_layered.sh
+#   RANK=0 NUM_TOKENS=64 HCCL_BUFFSIZE=2048 ./scripts/run_a3_layered.sh --num-processes 2
 #
 # 日志: logs/a3-<时间>-rank<N>.log (完整输出, 未过滤)
 
@@ -19,9 +20,10 @@ cd "$WORKDIR" || exit 1
 
 export RANK0_IP="${RANK0_IP:-61.47.19.68}"
 
-# CANN(plog/device)日志统一落到仓库目录下, 便于直接 grep 打点
-mkdir -p logs/cann
-export ASCEND_PROCESS_LOG_PATH="${ASCEND_PROCESS_LOG_PATH:-$WORKDIR/logs/cann}"
+# 按本轮和节点保存 CANN 日志，避免把上一轮的打点混进汇总。
+STAMP="$(date +%Y%m%d-%H%M%S)"
+export ASCEND_PROCESS_LOG_PATH="${ASCEND_PROCESS_LOG_PATH:-$WORKDIR/logs/cann/${STAMP}-rank${RANK:-auto}}"
+mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
 # kernel printf 由 INFO 级别的 device log 承载, 级别必须 <= 1
 export ASCEND_GLOBAL_LOG_LEVEL="${ASCEND_GLOBAL_LOG_LEVEL:-1}"
@@ -49,7 +51,6 @@ extra_args=()
 [ "$has_tokens_arg" = "0" ] && extra_args+=(--num-tokens "$NUM_TOKENS")
 
 mkdir -p logs
-STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG="logs/a3-${STAMP}-rank${RANK:-auto}.log"
 
 echo "[run] script-rev=2 (终端只回显关键行, CANN 日志落 logs/cann)"
@@ -62,7 +63,7 @@ echo "[run] 已启动 pid=$test_pid (完整输出进日志, 终端只显示关�
 
 # 只把打点/配置/错误行实时回显到终端, INFO 不进终端
 tail -n +1 -f "$LOG" 2>/dev/null \
-  | grep --line-buffered -E '\[ln\]|\[ln-host\]|\[config\]|routing|ERROR|Error|failed|Failed|invalid|trap|exception|aclnn' &
+  | grep --line-buffered -E '\[ln\]|\[ln-host\]|\[config\]|\[correctness\]|routing|ERROR|Error|failed|Failed|invalid|trap|exception|aclnn' &
 filter_pid=$!
 
 wait "$test_pid"

@@ -29,20 +29,7 @@ constexpr uint32_t kMaxTopk = 16U;
     } while (0)
 #endif
 constexpr uint32_t kDebugPacketLines = 6U;
-// Failed DISPATCH_DATA_READY polls at which the deadlock probe fires. Two
-// milestones give a time series: an early one catches "nothing posted yet",
-// the late one tells whether the peer's write ever lands.
-// Each milestone prints the flag word plus the ingress header, so the pair
-// separates "nothing arrived" (hdr=0) from "data arrived, flag missing or
-// stale" (hdr!=0, seen!=expect). Both are low: a trapped core stops polling,
-// and the earlier thresholds were only reachable in a run that never faulted.
-constexpr uint32_t kFlagProbePollsEarly = 1U << 12;
-constexpr uint32_t kFlagProbePollsLate = 1U << 20;
-// Cross-node posts used to wait for SQ credits forever, which turned a single
-// stalled QP into a 30-50s deadlock with no evidence. With a bound, the wait
-// reports the QP (dst/head/tail/bytes) through "[ln] sqtimeout" and the kernel
-// continues, so the op fails with a trace instead of timing out.
-constexpr uint64_t kCrossPostTimeoutCycles = 1ULL << 32;
+constexpr uint32_t kWaitLogInterval = 1U << 18U;
 
 template <typename T>
 class CamMoeDispatchNormalLayered
@@ -94,11 +81,13 @@ public:
         DumpPlanValues();
         DumpSendBatches();
         RunPipeline();
-        DXLOG("[ln] dx s3 aiv=%u\n", static_cast<uint32_t>(GetBlockIdx()));
+        DXLOG("[ln] dx s3 aiv=%u rank=%u epochLo=%u\n", static_cast<uint32_t>(GetBlockIdx()), info_.epRankId,
+              static_cast<uint32_t>(epoch_));
         SyncAll<true>();
         DrainOutbound();
         SyncAll<true>();
-        DXLOG("[ln] dx s4 aiv=%u\n", static_cast<uint32_t>(GetBlockIdx()));
+        DXLOG("[ln] dx s4 aiv=%u rank=%u epochLo=%u\n", static_cast<uint32_t>(GetBlockIdx()), info_.epRankId,
+              static_cast<uint32_t>(epoch_));
     }
 
 private:
@@ -145,9 +134,7 @@ private:
             const DataCopyExtParams params{1U, count, 0U, 0U, 0U};
             const DataCopyPadExtParams<uint8_t> padParams{false, 0U, 0U, 0U};
             DataCopyPad(*copyUb_, srcTensor, params, padParams);
-            // GM -> UB -> GM has no vector stage, so the dependency is MTE2 to
-            // MTE3, not MTE2 to V (the V pipe never produces an event here).
-            SyncFunc<HardEvent::MTE2_MTE3>();
+            SyncFunc<HardEvent::MTE2_V>();
             GlobalTensor<uint8_t> dstTensor;
             dstTensor.SetGlobalBuffer(dst + offset);
             DataCopyPad(dstTensor, *copyUb_, params);
@@ -224,9 +211,7 @@ private:
             const DataCopyExtParams params{1U, count, 0U, 0U, 0U};
             const DataCopyPadExtParams<uint8_t> padParams{false, 0U, 0U, 0U};
             DataCopyPad(*copyUb_, srcTensor, params, padParams);
-            // GM -> UB -> GM has no vector stage, so the dependency is MTE2 to
-            // MTE3, not MTE2 to V (the V pipe never produces an event here).
-            SyncFunc<HardEvent::MTE2_MTE3>();
+            SyncFunc<HardEvent::MTE2_V>();
             GlobalTensor<uint8_t> dstTensor;
             dstTensor.SetGlobalBuffer(dst + offset);
             DataCopyPad(dstTensor, *copyUb_, params);
@@ -500,25 +485,15 @@ private:
         return DedicatedRoles() ? core : core % ActiveAivNum();
     }
 
-    __aicore__ inline uint64_t ProbeFlag(uint64_t offset) const
+    __aicore__ inline bool HasFlag(uint64_t offset, Phase phase) const
     {
         auto *flag = (__gm__ uint64_t *)((__gm__ uint8_t *)comm_.WindowIn(info_.epRankId) + offset);
-        // The word is written by the peer's RDMA engine, not by a local core.
-        // Drop this core's cached line first, the same way notify's Wait() does
-        // before polling a peer-written flag; otherwise a poll loop can keep
-        // reading the pre-arrival value forever.
-        cacheReadInvalidate((__gm__ uint8_t *)flag, sizeof(uint64_t));
         GlobalTensor<uint8_t> source;
         source.SetGlobalBuffer((__gm__ uint8_t *)flag);
         DataCopyPad(*copyUb_, source, DataCopyExtParams{1U, sizeof(uint64_t), 0U, 0U, 0U},
                     DataCopyPadExtParams<uint8_t>{false, 0U, 0U, 0U});
         SyncFunc<HardEvent::MTE2_S>();
-        return copyUb_->template ReinterpretCast<uint64_t>().GetValue(0);
-    }
-
-    __aicore__ inline bool HasFlag(uint64_t offset, Phase phase) const
-    {
-        return ProbeFlag(offset) == ComposeFlag(epoch_, phase);
+        return copyUb_->template ReinterpretCast<uint64_t>().GetValue(0) == ComposeFlag(epoch_, phase);
     }
 
     __aicore__ inline uint64_t SourcePipelineAddress(uint32_t sourceServer, uint32_t targetServer, uint32_t slot) const
@@ -536,43 +511,30 @@ private:
     {
         auto *local = (__gm__ uint64_t *)(localOut_ + offset);
         CopyPeerFlag(local, ComposeFlag(epoch_, phase));
-        // The ready-flag WQE sources this word from GM, not from the AIV cache;
-        // without the flush the NIC reads the previous invocation's value and
-        // the peer's HasFlag never matches.
-#ifndef __DAV_C310__
-        cacheWriteThrough(reinterpret_cast<__gm__ uint8_t *>(local), sizeof(uint64_t));
-#endif
         auto *remote = (__gm__ uint64_t *)((__gm__ uint8_t *)comm_.WindowIn(rank) + offset);
         if (rank == info_.epRankId) {
             CopyPeerFlag(remote, ComposeFlag(epoch_, phase));
         } else {
             AscendC::PipeBarrier<PIPE_ALL>();
-            const bool ok =
-                comm_.PostReadyFlag((GM_ADDR)local, (GM_ADDR)remote, rank, *doorbellUb_, *headUb_,
-                                    kCrossPostTimeoutCycles);
-            if (!ok) {
-                DXLOG("[ln] dx flagsendfail aiv=%u rank=%u off=%x\n", static_cast<uint32_t>(GetBlockIdx()), rank,
-                      static_cast<uint32_t>(offset));
+            if (!comm_.PostReadyFlag((GM_ADDR)local, (GM_ADDR)remote, rank, *doorbellUb_, *headUb_, 0U)) {
+                DXLOG("[ln] dx flagfail rank=%u dst=%u aiv=%u phase=%u off=%x epochLo=%u\n", info_.epRankId, rank,
+                      static_cast<uint32_t>(GetBlockIdx()), static_cast<uint32_t>(phase), static_cast<uint32_t>(offset),
+                      static_cast<uint32_t>(epoch_));
             }
         }
     }
 
-    __aicore__ inline bool WriteBatchRange(uint32_t rank, __gm__ uint8_t *dst, __gm__ uint8_t *src, uint32_t bytes)
+    __aicore__ inline void WriteBatchRange(uint32_t rank, __gm__ uint8_t *dst, __gm__ uint8_t *src, uint32_t bytes)
     {
         if (bytes == 0U) {
-            return true;
+            return;
         }
         if (rank == info_.epRankId) {
             CopyPeerBytes(dst, src, bytes);
-            return true;
+        } else if (!comm_.PostRdmaSend(src, dst, rank, bytes, *doorbellUb_, *headUb_, 0U)) {
+            DXLOG("[ln] dx postfail rank=%u dst=%u aiv=%u bytes=%u epochLo=%u\n", info_.epRankId, rank,
+                  static_cast<uint32_t>(GetBlockIdx()), bytes, static_cast<uint32_t>(epoch_));
         }
-        // The result used to be dropped, so a rejected post (null AiRMA table,
-        // null endpoint) could not be told apart from a queued one.
-        const bool ok = comm_.PostRdmaSend(src, dst, rank, bytes, *doorbellUb_, *headUb_, kCrossPostTimeoutCycles);
-        if (!ok) {
-            DXLOG("[ln] dx postfail aiv=%u rank=%u bytes=%u\n", static_cast<uint32_t>(GetBlockIdx()), rank, bytes);
-        }
-        return ok;
     }
 
     __aicore__ inline uint32_t PacketCount(uint32_t destinationServer) const
@@ -624,10 +586,6 @@ private:
                                 members * sizeof(DispatchMemberMeta));
             }
         }
-        // Boundary marker: "[ln] dx saddr" without this line means the data
-        // posts never returned; this line without "[ln] dx faddr" means the
-        // flag staging/RDMA post is where the send core stopped.
-        DXLOG("[ln] dx mddone aiv=%u srv=%u\n", static_cast<uint32_t>(GetBlockIdx()), destinationServer);
         PublishDispatchReady(destinationServer, rank); /* DISPATCH_DATA_READY */
     }
 
@@ -650,7 +608,7 @@ private:
                        Phase::DISPATCH_CHUNK_READY); /* DISPATCH_CHUNK_READY */
     }
 
-    __aicore__ inline bool TrySendServer(uint32_t server, __gm__ uint32_t *state)
+    __aicore__ inline bool TrySendServer(uint32_t server, __gm__ uint32_t *state, bool traceWait)
     {
         /*
          * bit31: inbound reusable ACK
@@ -671,30 +629,33 @@ private:
                 /* 把元数据（头部 packetMeta + memberMeta；单 chunk 时连 tokenRecord 一起）写到对端 ingress，并置
                  * DISPATCH_DATA_READY */
                 SendMetadata(server);
-                // Marker: SendMetadata posts every data WQE and the ready flag.
-                // "dx send" without "dx sent" means a post never returned.
-                DXLOG("[ln] dx sent aiv=%u srv=%u pk=%u ch=%u\n", static_cast<uint32_t>(GetBlockIdx()), server,
-                      PacketCount(server), chunks);
             } else {
                 /* 把第 next-1 个 chunk 的 tokenRecord 段写到对端，并置 DISPATCH_CHUNK_READY */
                 SendChunk(server, next - 1U);
-                DXLOG("[ln] dx chunk aiv=%u srv=%u n=%u\n", static_cast<uint32_t>(GetBlockIdx()), server, next - 1U);
             }
             current = (current & 0xc0000000U) | (next + 1U);  // 保留两个ack位，推进
             StoreWords(state + server, &current, 1U);
         }
-        if ((current & INBOUND_ACK) == 0U &&
-            HasFlag(SourcePipelineAddress(server, sourceServer_, layout_.dispatchMaxChunks + 1U),
-                    Phase::DISPATCH_REVERSE_DONE)) {  // 等本地元数据全部转发完： DISPATCH_REVERSE_DONE
+        const bool reverseDone = (current & INBOUND_ACK) != 0U ||
+                                 HasFlag(SourcePipelineAddress(server, sourceServer_, layout_.dispatchMaxChunks + 1U),
+                                         Phase::DISPATCH_REVERSE_DONE);
+        uint32_t pendingOwner = info_.ranksPerServer;
+        if ((current & INBOUND_ACK) == 0U && reverseDone) {
             bool consumed = true;
             for (uint32_t owner = 0U; owner < info_.ranksPerServer;
                  ++owner) {  // 判断本 server 内 所有 rank 都已 DISPATCH_REUSABLE
-                consumed &= HasFlag(OwnerPipelineAddress(server, owner, layout_.dispatchMaxChunks + 1U),
-                                    Phase::DISPATCH_REUSABLE);
+                const bool ready = HasFlag(OwnerPipelineAddress(server, owner, layout_.dispatchMaxChunks + 1U),
+                                           Phase::DISPATCH_REUSABLE);
+                if (traceWait && !ready && consumed) {
+                    pendingOwner = owner;
+                }
+                consumed &= ready;
             }
             if (consumed) {
                 /* 向对端同号 rank 发 DISPATCH_REUSABLE */
                 const uint32_t rank = server * info_.ranksPerServer + info_.rankInServer;
+                DXLOG("[ln] dx ackpost rank=%u dst=%u aiv=%u epochLo=%u\n", info_.epRankId, rank,
+                      static_cast<uint32_t>(GetBlockIdx()), static_cast<uint32_t>(epoch_));
                 SendFlagToRank(rank, SourcePipelineAddress(server, sourceServer_, layout_.dispatchMaxChunks),
                                Phase::DISPATCH_REUSABLE);
                 current |= INBOUND_ACK;
@@ -707,8 +668,16 @@ private:
             current |= OUTBOUND_ACK;
             StoreWords(state + server, &current, 1U);
         }
-        /* 发送核任务是否完成 */
-        return (current & (OUTBOUND_ACK | INBOUND_ACK)) == (OUTBOUND_ACK | INBOUND_ACK);
+        const bool done = (current & (OUTBOUND_ACK | INBOUND_ACK)) == (OUTBOUND_ACK | INBOUND_ACK);
+        if (traceWait && !done) {
+            DXLOG("[ln] dx sendwait rank=%u aiv=%u srv=%u epochLo=%u next=%u chunks=%u "
+                  "reverse=%u pendingOwner=%u ackAttempted=%u peerAck=%u\n",
+                  info_.epRankId, static_cast<uint32_t>(GetBlockIdx()), server, static_cast<uint32_t>(epoch_),
+                  current & 0x1fffffffU, chunks, static_cast<uint32_t>(reverseDone), pendingOwner,
+                  static_cast<uint32_t>((current & INBOUND_ACK) != 0U),
+                  static_cast<uint32_t>((current & OUTBOUND_ACK) != 0U));
+        }
+        return done;
     }
 
     __aicore__ inline void DrainOutbound()
@@ -721,7 +690,11 @@ private:
                 continue;
             }
             const uint32_t rank = server * info_.ranksPerServer + info_.rankInServer;
-            comm_.Drain(rank, 0U);
+            DXLOG("[ln] dx drain rank=%u dst=%u aiv=%u epochLo=%u\n", info_.epRankId, rank, aiv,
+                  static_cast<uint32_t>(epoch_));
+            const bool drained = comm_.Drain(rank, 0U);
+            DXLOG("[ln] dx drainret rank=%u dst=%u aiv=%u epochLo=%u ok=%u\n", info_.epRankId, rank, aiv,
+                  static_cast<uint32_t>(epoch_), static_cast<uint32_t>(drained));
         }
     }
 
@@ -735,34 +708,18 @@ private:
         }
     }
 
-    __aicore__ inline bool TryReceiveSource(uint32_t sourceServer, __gm__ uint32_t *state)
+    __aicore__ inline bool TryReceiveSource(uint32_t sourceServer, __gm__ uint32_t *state, bool traceWait)
     {
         uint32_t next = LoadWord(state + info_.serverNum + sourceServer);
         auto *in = (__gm__ uint8_t *)comm_.WindowIn(info_.epRankId);
         const auto p = MakePlanLayout(info_.bs, info_.maxBs, info_.k, info_.moeExpertNum, info_.epWorldSize,
                                       info_.serverNum, info_.ranksPerServer, 1U, info_.maxBs);
         if (next == 0U) {
-            const uint64_t readyOffset = DispatchReadyAddress(sourceServer, sourceServer_);
-            const uint64_t expectFlag = ComposeFlag(epoch_, Phase::DISPATCH_DATA_READY);
-            const uint64_t seenFlag = ProbeFlag(readyOffset);
-            if (seenFlag != expectFlag) {  // 等待 DISPATCH_DATA_READY
-                // Probe the deadlock, not the first poll: the local self page
-                // also reads 0 until its sender posts. The two milestones dump
-                // the flag plus the ingress header, which separates "nothing
-                // arrived" (hdr=0) from "data arrived, flag missing/stale"
-                // (hdr!=0, seen!=expect).
-                if (dbgRflag_ < kFlagProbePollsLate) {
-                    ++dbgRflag_;
-                    if (dbgRflag_ == kFlagProbePollsEarly || dbgRflag_ == kFlagProbePollsLate) {
-                        const uint64_t ingress = IngressOffset(sourceServer, false);
-                        const uint64_t header = ProbeFlag(DispatchPayloadAddress(layout_, ingress));
-                        DXLOG("[ln] dx rflag aiv=%u src=%u polls=%u off=%x ing=%x seen=%x.%x expect=%x.%x hdr=%x.%x\n",
-                              static_cast<uint32_t>(GetBlockIdx()), sourceServer, dbgRflag_,
-                              static_cast<uint32_t>(readyOffset), static_cast<uint32_t>(ingress),
-                              static_cast<uint32_t>(seenFlag >> 32U), static_cast<uint32_t>(seenFlag),
-                              static_cast<uint32_t>(expectFlag >> 32U), static_cast<uint32_t>(expectFlag),
-                              static_cast<uint32_t>(header >> 32U), static_cast<uint32_t>(header));
-                    }
+            if (!HasFlag(DispatchReadyAddress(sourceServer, sourceServer_),
+                         Phase::DISPATCH_DATA_READY)) {  // 等待 DISPATCH_DATA_READY
+                if (traceWait) {
+                    DXLOG("[ln] dx recvwait rank=%u aiv=%u src=%u epochLo=%u phase=data\n", info_.epRankId,
+                          static_cast<uint32_t>(GetBlockIdx()), sourceServer, static_cast<uint32_t>(epoch_));
                 }
                 return false;
             }
@@ -879,6 +836,10 @@ private:
         const uint32_t chunk = next - 1U;
         if (!HasFlag(SourcePipelineAddress(sourceServer, sourceServer_, chunk),
                      Phase::DISPATCH_CHUNK_READY)) {  // 等待 DISPATCH_CHUNK_READY
+            if (traceWait) {
+                DXLOG("[ln] dx recvwait rank=%u aiv=%u src=%u epochLo=%u phase=chunk chunk=%u\n", info_.epRankId,
+                      static_cast<uint32_t>(GetBlockIdx()), sourceServer, static_cast<uint32_t>(epoch_), chunk);
+            }
             return false;
         }
         // 读取收到的元数据
@@ -1021,17 +982,19 @@ private:
         const uint32_t n = info_.serverNum;
         const uint32_t aivNum = ActiveAivNum();
         auto *state = Scratch(aiv);  // 状态区
+        uint32_t polls = 0U;
         while (true) {
+            const bool traceWait = (++polls % kWaitLogInterval) == 0U;
             bool done = true;  // 所有角色是否都完成
             for (uint32_t server = 0U; server < n; ++server) {
                 const uint32_t sendCore = DedicatedRoles() ? server : server % aivNum; /* 每个server一个发送核 */
                 const uint32_t recvCore =
                     DedicatedRoles() ? n + server : (n + server) % aivNum; /* 每个server一个接收核 */
                 if (aiv == sendCore) {
-                    done &= TrySendServer(server, state);  // 跨server发送
+                    done &= TrySendServer(server, state, traceWait);  // 跨server发送
                 }
                 if (aiv == recvCore) {
-                    done &= TryReceiveSource(server, state);  // 跨server接收
+                    done &= TryReceiveSource(server, state, traceWait);  // 跨server接收
                 }
             }
             for (uint32_t proxy = 0U; proxy < info_.ranksPerServer; ++proxy) {
@@ -1041,7 +1004,12 @@ private:
                         continue;
                     }
                     for (uint32_t source = 0U; source < n; ++source) {  // 组内每个核均处理
-                        done &= TryConsumeOwner(source, proxy, worker, workers, state);
+                        const bool consumed = TryConsumeOwner(source, proxy, worker, workers, state);
+                        if (traceWait && !consumed) {
+                            DXLOG("[ln] dx ownerwait rank=%u aiv=%u src=%u proxy=%u worker=%u epochLo=%u\n",
+                                  info_.epRankId, aiv, source, proxy, worker, static_cast<uint32_t>(epoch_));
+                        }
+                        done &= consumed;
                     }
                 }
             }
@@ -1058,32 +1026,16 @@ private:
         const uint64_t readyOffset = DispatchReadyAddress(sourceServer_, destinationServer);
         auto *localFlag = (__gm__ uint64_t *)(localOut_ + readyOffset);
         CopyPeerFlag(localFlag, ComposeFlag(epoch_, Phase::DISPATCH_DATA_READY));
-        // Same as SendFlagToRank: the RDMA WQE reads the flag word from GM, so
-        // it must be written back before the doorbell is rung.
-#ifndef __DAV_C310__
-        cacheWriteThrough(reinterpret_cast<__gm__ uint8_t *>(localFlag), sizeof(uint64_t));
-#endif
         auto *remoteFlag = (__gm__ uint64_t *)((__gm__ uint8_t *)comm_.WindowIn(dstRank) + readyOffset);
         if (destinationServer == sourceServer_) {
             CopyPeerFlag(remoteFlag, ComposeFlag(epoch_, Phase::DISPATCH_DATA_READY));
             return;
         } else {
-            const uint64_t localAddr = reinterpret_cast<uint64_t>(localFlag);
-            const uint64_t remoteAddr = reinterpret_cast<uint64_t>(remoteFlag);
-            // The peer polls this lane in its own WindowIn, so this line must
-            // match the receiver's [ln] dx rflag off. Printed once per target.
-            DXLOG("[ln] dx faddr aiv=%u srv=%u dst=%u off=%x loc=%x.%x rem=%x.%x\n",
-                  static_cast<uint32_t>(GetBlockIdx()), destinationServer, dstRank,
-                  static_cast<uint32_t>(readyOffset), static_cast<uint32_t>(localAddr >> 32U),
-                  static_cast<uint32_t>(localAddr), static_cast<uint32_t>(remoteAddr >> 32U),
-                  static_cast<uint32_t>(remoteAddr));
             AscendC::PipeBarrier<PIPE_ALL>();
-            const bool ok =
-                comm_.PostReadyFlag((GM_ADDR)localFlag, (GM_ADDR)remoteFlag, dstRank, *doorbellUb_, *headUb_,
-                                    kCrossPostTimeoutCycles);
-            if (!ok) {
-                DXLOG("[ln] dx flagfail aiv=%u dst=%u off=%x\n", static_cast<uint32_t>(GetBlockIdx()), dstRank,
-                      static_cast<uint32_t>(readyOffset));
+            if (!comm_.PostReadyFlag((GM_ADDR)localFlag, (GM_ADDR)remoteFlag, dstRank, *doorbellUb_, *headUb_, 0U)) {
+                DXLOG("[ln] dx flagfail rank=%u dst=%u aiv=%u phase=%u off=%x epochLo=%u\n", info_.epRankId, dstRank,
+                      static_cast<uint32_t>(GetBlockIdx()), static_cast<uint32_t>(Phase::DISPATCH_DATA_READY),
+                      static_cast<uint32_t>(readyOffset), static_cast<uint32_t>(epoch_));
             }
         }
     }
@@ -1509,7 +1461,6 @@ private:
     uint32_t dbgBad_{0};
     uint32_t dbgSlot_{0};
     uint32_t dbgPers_{0};
-    uint32_t dbgRflag_{0};
     uint32_t dbgProbe_{0};
     uint32_t dbgSend_{0};
     uint32_t dbgRmem_{0};
@@ -1541,9 +1492,6 @@ extern "C" __global__ __aicore__ void cam_moe_dispatch_normal_layered(GM_ADDR ro
         pipe.InitBuffer(hcommUb, HCOMM_UB_BUF_SIZE);
 #endif
         auto doorbellUb = rdmaUb.GetWithOffset<uint64_t>(1U, 0U);
-        // DataCopyPad 的 UB->GM 方向要求 UB 地址 32B 对齐。head 原来放在偏移 16，
-        // 和 doorbell 挤在同一个 32B 块里，PostRdmaSend 回写 head 时的 UB 地址未对齐，
-        // 会触发 vector core exception（507035）。notify 内核已按同样方式修正为 32。
         auto headUb = rdmaUb.GetWithOffset<uint32_t>(1U, 32U);
         auto copyTensor = copyUb.Get<uint8_t>();
 #ifdef __DAV_C310__

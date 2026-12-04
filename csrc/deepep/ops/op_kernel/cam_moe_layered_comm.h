@@ -176,11 +176,18 @@ public:
         cacheWriteThrough((__gm__ uint8_t *)headAddr, sizeof(uint64_t));
         uint64_t head = *headAddr;
         const uint64_t start = AscendC::GetSystemCycle();
+        uint32_t polls = 0U;
         AscendC::PipeBarrier<PIPE_ALL>();
         while (true) {
             cacheWriteThrough((__gm__ uint8_t *)tailAddr, sizeof(uint64_t));
-            if (head - *tailAddr < qp->depth - 1U) {
+            const uint32_t completed = *tailAddr;
+            if (head - completed < qp->depth - 1U) {
                 break;
+            }
+            if ((++polls % (1U << 18U)) == 0U) {
+                printf("[ln] sqwait rank=%u dst=%u aiv=%u head=%x tail=%x depth=%x bytes=%u\n", rankId_, dstRank,
+                       static_cast<uint32_t>(GetBlockIdx()), static_cast<uint32_t>(head), completed,
+                       static_cast<uint32_t>(qp->depth), bytes);
             }
             if (timeoutCycles != 0U && AscendC::GetSystemCycle() - start > timeoutCycles) {
                 // The caller only gets false, so name the stalled QP here. This
@@ -455,9 +462,15 @@ public:
         cacheReadInvalidate((__gm__ uint8_t *)head, sizeof(uint32_t));
         const uint32_t submitted = *head;
         const uint64_t start = AscendC::GetSystemCycle();
+        uint32_t polls = 0U;
         while (true) {
             cacheReadInvalidate((__gm__ uint8_t *)tail, sizeof(uint32_t));
-            if (*tail == submitted) return true;
+            const uint32_t completed = *tail;
+            if (completed == submitted) return true;
+            if ((++polls % (1U << 18U)) == 0U) {
+                printf("[ln] drainwait rank=%u dst=%u aiv=%u head=%x tail=%x\n", rankId_, dstRank,
+                       static_cast<uint32_t>(GetBlockIdx()), submitted, completed);
+            }
             if (timeoutCycles != 0U && AscendC::GetSystemCycle() - start > timeoutCycles) return false;
         }
 #else

@@ -35,12 +35,12 @@ from utils import (
 
 MAX_BATCH_SIZE = 4096
 
-# A3 硬件拓扑: 2 节点 x 16 卡
-A3_LOCAL_RANKS = 16
+A3_DEFAULT_LOCAL_RANKS = 16
+A3_DEBUG_LOCAL_RANKS = 2
 A3_NUM_NODES = 2
 
 # A3 正常模式 dispatch 在 device 侧对应的 kernel 名
-# 分层模式（DEEPEP_LAYERED_RANKS_PER_SERVER=16）: 节点内 HCCS 聚合 -> RoCE 跨节点 -> 对端 HCCS 分发
+# 分层模式: 节点内 HCCS 聚合 -> RoCE 跨节点 -> 对端 HCCS 分发
 A3_LAYERED_DISPATCH_KERNELS = (
     "CamMoeDispatchNormalLayered",
     "NotifyDispatchNormalLayered",
@@ -222,6 +222,14 @@ def test_main(
             ).abs()
             + 1
         )
+        if (
+            is_layered
+            and num_local_ranks == A3_DEBUG_LOCAL_RANKS
+            and num_topk >= num_ranks
+        ):
+            # Route token 0 to an expert on each rank. The other tokens stay random.
+            scores[0].zero_()
+            scores[0, ::experts_per_rank] = 1.0
         topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=False)[1]
 
     topk_weights = (
@@ -498,6 +506,7 @@ def test_main(
                 "async_finish": False,
                 "topk_weights": handle[topk_weights_idx],
             }
+            log_rank(rank, "correctness", f"combine start, data={x_tag}")
             combined_x, combined_topk_weights, event = buffer.combine(**combine_args)
             check_x = combined_x.float()
             ref_x = x_pure_rand if current_x is x_pure_rand else x
@@ -628,20 +637,15 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         f"dist 初始化完成, num_ranks={num_ranks}, num_local_ranks={num_local_ranks}",
     )
 
-    # A3 拓扑校验: 2 节点 x 16 卡
-    assert num_local_ranks == A3_LOCAL_RANKS, (
-        f"A3 expects {A3_LOCAL_RANKS} NPUs per node, got num_local_ranks={num_local_ranks}. "
-        f"Please run with --num-processes {A3_LOCAL_RANKS}."
-    )
-    assert num_ranks == A3_LOCAL_RANKS * A3_NUM_NODES, (
-        f"A3 expects {A3_NUM_NODES} nodes x {A3_LOCAL_RANKS} NPUs = "
-        f"{A3_LOCAL_RANKS * A3_NUM_NODES} ranks, got num_ranks={num_ranks}. "
+    assert num_ranks == num_local_ranks * A3_NUM_NODES, (
+        f"A3 expects {A3_NUM_NODES} nodes x {num_local_ranks} NPUs = "
+        f"{num_local_ranks * A3_NUM_NODES} ranks, got num_ranks={num_ranks}. "
         f"Check WORLD_SIZE (number of nodes) and RANK."
     )
     log_rank(
         rank,
         "init",
-        f"A3 拓扑校验通过 ({A3_NUM_NODES} nodes x {A3_LOCAL_RANKS} NPUs)",
+        f"A3 拓扑校验通过 ({A3_NUM_NODES} nodes x {num_local_ranks} NPUs)",
     )
 
     log_rank(rank, "init", f"local_rank={local_rank}, 开始创建 Buffer...")
@@ -672,7 +676,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--num-processes",
         type=int,
-        default=16,
+        choices=(A3_DEBUG_LOCAL_RANKS, A3_DEFAULT_LOCAL_RANKS),
+        default=A3_DEFAULT_LOCAL_RANKS,
         help="Number of local processes to spawn, i.e. NPUs per node (default: 16)",
     )
     parser.add_argument(
@@ -735,7 +740,17 @@ if __name__ == "__main__":
 
         set_environment()
 
-    # 每个节点一个日志文件, 节点内 16 个 rank 追加写入同一个文件
+    if args.num_processes == A3_DEBUG_LOCAL_RANKS:
+        expected = str(args.num_processes)
+        ranks_per_server = os.environ.setdefault(
+            "DEEPEP_LAYERED_RANKS_PER_SERVER", expected
+        )
+        if ranks_per_server != expected:
+            parser.error(
+                f"--num-processes 2 requires DEEPEP_LAYERED_RANKS_PER_SERVER={expected}"
+            )
+
+    # 每个节点一个日志文件，节点内各 rank 追加写入同一个文件
     node_rank = os.getenv("RANK", "0")
     args.log_file = os.path.abspath(
         os.path.join(
