@@ -431,6 +431,8 @@ def test_main(
         valid_routes = topk_idx != -1
         valid_tokens = valid_routes.any(dim=1)
         diff_threshold = get_diff_threshold("bf16")
+        rows = [("Input", "Output shape", "calc_diff", "Threshold", "Check")]
+        failure = None
         for current_x in filter(lambda elem: elem is not None, (x_pure_rand, x)):
             x_tag = "x_pure_rand" if current_x is x_pure_rand else "x"
             current_weights = (
@@ -525,18 +527,32 @@ def test_main(
             diff = calc_diff(
                 combined_x.float()[valid_tokens], golden[valid_tokens]
             )
-            log_rank(
-                rank,
-                "correctness",
-                f"combine done, data={x_tag}, combined_x.shape={tuple(combined_x.shape)}, "
-                f"diff={diff:.6f}, threshold={diff_threshold}",
+            passed = diff < diff_threshold
+            rows.append(
+                (
+                    x_tag,
+                    str(tuple(combined_x.shape)),
+                    f"{diff:.3e}",
+                    f"{diff_threshold:.3e}",
+                    "PASS" if passed else "FAIL",
+                )
             )
-            assert diff < diff_threshold, (
-                f"Rank {rank} combine differs from the input golden for {x_tag}: "
-                f"diff={diff}, threshold={diff_threshold}"
-            )
+            if not passed:
+                failure = (
+                    f"Rank {rank} combine differs from the input golden for {x_tag}: "
+                    f"diff={diff}, threshold={diff_threshold}"
+                )
+                break
 
-            log_rank(rank, "correctness", f"passed, data={x_tag}")
+        widths = [max(map(len, cells)) for cells in zip(*rows)]
+        lines = [
+            " | ".join(cell.rjust(width) for cell, width in zip(row, widths))
+            for row in rows
+        ]
+        lines.insert(1, "-+-".join("-" * width for width in widths))
+        lines.insert(0, "A3 Combine accuracy vs golden (BF16)")
+        print("\n".join(f"[Rank {rank}] [accuracy] {line}" for line in lines), flush=True)
+        assert failure is None, failure
         if local_rank == 0:
             print("", flush=True)
 

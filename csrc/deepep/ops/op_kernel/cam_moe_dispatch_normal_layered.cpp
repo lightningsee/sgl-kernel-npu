@@ -18,7 +18,7 @@ constexpr uint32_t kMaxTopk = 16U;
 // keep collecting them. Stage markers print once per core; per-packet markers
 // are capped per core so the small per-core ring buffer keeps the last lines.
 #ifndef DEEPEP_LAYERED_DEBUG_LOG
-#define DEEPEP_LAYERED_DEBUG_LOG 1
+#define DEEPEP_LAYERED_DEBUG_LOG 0
 #endif
 
 #if DEEPEP_LAYERED_DEBUG_LOG

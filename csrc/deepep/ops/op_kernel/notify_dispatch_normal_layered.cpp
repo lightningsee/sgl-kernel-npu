@@ -49,9 +49,9 @@ static_assert(CACHE_LINE_ISOLATION_BYTES % AscendC::CACHE_LINE_SIZE == 0U,
 // that never came back. Keep the added points few and terse: kernel printf has
 // a small per-core buffer and the last line printed is what identifies the
 // fault on a trap.
-// Compile with -DDEEPEP_LAYERED_DEBUG_LOG=0 to drop every print.
+// Compile with -DDEEPEP_LAYERED_DEBUG_LOG=1 to enable kernel debug prints.
 #ifndef DEEPEP_LAYERED_DEBUG_LOG
-#define DEEPEP_LAYERED_DEBUG_LOG 1
+#define DEEPEP_LAYERED_DEBUG_LOG 0
 #endif
 
 // Only the first DEEPEP_LAYERED_DEBUG_AIVS AIVs emit TracePoints. The

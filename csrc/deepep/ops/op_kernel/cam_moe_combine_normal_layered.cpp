@@ -23,7 +23,7 @@ constexpr uint64_t kCrossPostTimeoutCycles = 1ULL << 32;
 // "[ln] cx" markers show whether the combine kernel is reached and which stage
 // it stops in. Same "[ln]" prefix keeps scripts/run_a3_layered.sh collecting.
 #ifndef DEEPEP_LAYERED_DEBUG_LOG
-#define DEEPEP_LAYERED_DEBUG_LOG 1
+#define DEEPEP_LAYERED_DEBUG_LOG 0
 #endif
 
 #if DEEPEP_LAYERED_DEBUG_LOG
