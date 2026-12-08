@@ -68,6 +68,8 @@ if [[ $platform == a3 ]]; then
 else
     a5_args=(--num-processes 4 --num-warmups 3 --num-tests 10)
     run_case 'A5 MXFP8 E4M3' "$fused_test" "${a5_args[@]}" --quant fp8_e4m3
+    run_case 'A5 fixed-column route drop' "$fused_test" "${a5_args[@]}" \
+        --quant fp8_e4m3 --num-tokens 32 --num-experts 32 --num-topk 2 --topk-drop-col 0
     run_case 'A5 MXFP8 E5M2 top-k=1' "$fused_test" "${a5_args[@]}" \
         --quant fp8_e5m2 --num-tokens 2 --num-experts 32 --num-topk 1
     run_case 'A5 single active source rank' "$fused_test" "${a5_args[@]}" \

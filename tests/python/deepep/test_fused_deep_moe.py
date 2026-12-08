@@ -896,33 +896,52 @@ def make_small_warmup_burn_in_buffers(
     return lhs, rhs
 
 
+def mask_a5_dropped_route(inputs, drop_col):
+    if drop_col < 0:
+        return inputs
+    expert_ids = inputs["expert_ids"].clone()
+    expert_scales = inputs["expert_scales"].clone()
+    expert_ids[:, drop_col] = -1
+    expert_scales[:, drop_col] = 0
+    return {**inputs, "expert_ids": expert_ids, "expert_scales": expert_scales}
+
+
 def make_small_op_padded_inputs(
     inputs: Dict[str, torch.Tensor],
     local_num_tokens: int,
     padded_num_tokens: int,
+    *,
+    drop_col: int = -1,
 ) -> Dict[str, torch.Tensor]:
+    expert_ids, expert_scales = inputs["expert_ids"], inputs["expert_scales"]
+    if drop_col >= 0:
+        # MC2 uses a token mask. Pack only the surviving routes into its input.
+        expert_ids = torch.cat((expert_ids[:, :drop_col], expert_ids[:, drop_col + 1:]), dim=1)
+        expert_scales = torch.cat(
+            (expert_scales[:, :drop_col], expert_scales[:, drop_col + 1:]), dim=1
+        )
     x_padded = torch.zeros(
         (padded_num_tokens, inputs["x"].shape[1]),
         dtype=inputs["x"].dtype,
         device=inputs["x"].device,
     )
     expert_ids_padded = torch.zeros(
-        (padded_num_tokens, inputs["expert_ids"].shape[1]),
-        dtype=inputs["expert_ids"].dtype,
-        device=inputs["expert_ids"].device,
+        (padded_num_tokens, expert_ids.shape[1]),
+        dtype=expert_ids.dtype,
+        device=expert_ids.device,
     )
     expert_scales_padded = torch.zeros(
-        (padded_num_tokens, inputs["expert_scales"].shape[1]),
-        dtype=inputs["expert_scales"].dtype,
-        device=inputs["expert_scales"].device,
+        (padded_num_tokens, expert_scales.shape[1]),
+        dtype=expert_scales.dtype,
+        device=expert_scales.device,
     )
     x_active_mask = torch.zeros(
         (padded_num_tokens,), dtype=torch.bool, device=inputs["x"].device
     )
 
     x_padded[:local_num_tokens] = inputs["x"]
-    expert_ids_padded[:local_num_tokens] = inputs["expert_ids"]
-    expert_scales_padded[:local_num_tokens] = inputs["expert_scales"]
+    expert_ids_padded[:local_num_tokens] = expert_ids
+    expert_scales_padded[:local_num_tokens] = expert_scales
     x_active_mask[:local_num_tokens] = True
 
     return {
@@ -984,12 +1003,13 @@ def make_random_profile_cases(
             "expert_ids": expert_ids,
             "expert_scales": expert_scales,
         }
+        fused_inputs = mask_a5_dropped_route(fused_inputs, args.topk_drop_col)
         cases.append(
             {
                 "seed": case_seed,
                 "fused_inputs": fused_inputs,
                 "small_inputs": make_small_op_padded_inputs(
-                    fused_inputs, local_num_tokens, padded_num_tokens
+                    fused_inputs, local_num_tokens, padded_num_tokens, drop_col=args.topk_drop_col
                 ),
             }
         )
@@ -1026,7 +1046,7 @@ def make_fixed_profile_cases(
         for name in ("x", "expert_ids", "expert_scales"):
             fused_inputs[name] = source["fused_inputs"][name].clone()
         small_inputs = make_small_op_padded_inputs(
-            fused_inputs, local_num_tokens, padded_num_tokens
+            fused_inputs, local_num_tokens, padded_num_tokens, drop_col=args.topk_drop_col
         )
         cases.append(
             {
@@ -1542,14 +1562,25 @@ def summarize_output_accuracy(reference, actual):
 
 
 def get_round_robin_expert_counts(
-    total_assignments: int, num_experts: int, first_expert: int, local_experts: int
+    num_tokens: int,
+    num_topk: int,
+    num_experts: int,
+    first_expert: int,
+    local_experts: int,
+    drop_col: int = -1,
 ) -> List[int]:
     # Global routing walks expert IDs from zero and wraps at num_experts.
-    full_cycles, remaining = divmod(total_assignments, num_experts)
-    return [
+    full_cycles, remaining = divmod(num_tokens * num_topk, num_experts)
+    counts = [
         full_cycles + int(expert_id < remaining)
         for expert_id in range(first_expert, first_expert + local_experts)
     ]
+    if drop_col >= 0:
+        for slot in range(drop_col, num_tokens * num_topk, num_topk):
+            local_id = slot % num_experts - first_expert
+            if 0 <= local_id < local_experts:
+                counts[local_id] -= 1
+    return counts
 
 
 @torch.inference_mode()
@@ -1591,8 +1622,9 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
             token_prefix_before_rank,
             args,
         )
+        inputs = mask_a5_dropped_route(inputs, args.topk_drop_col)
         small_op_inputs = make_small_op_padded_inputs(
-            inputs, local_num_tokens, padded_num_tokens
+            inputs, local_num_tokens, padded_num_tokens, drop_col=args.topk_drop_col
         )
         warmup_burn_in_buffers = make_small_warmup_burn_in_buffers(
             local_num_tokens, args
@@ -1604,7 +1636,8 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         first_expert = rank * local_experts
         if args.single_active_rank is None:
             expected_counts = get_round_robin_expert_counts(
-                real_global_bs * args.num_topk, args.num_experts, first_expert, local_experts
+                real_global_bs, args.num_topk, args.num_experts, first_expert, local_experts,
+                drop_col=args.topk_drop_col,
             )
         else:
             active_rank = args.single_active_rank
@@ -1613,7 +1646,7 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
             else:
                 active_topk = torch.empty(args.num_topk, dtype=torch.int32, device="npu")
             dist.broadcast(active_topk, src=active_rank)
-            active_topk_experts = active_topk.tolist()
+            active_topk_experts = [expert_id for expert_id in active_topk.tolist() if expert_id >= 0]
             expected_counts = [
                 active_topk_experts.count(expert_id)
                 for expert_id in range(first_expert, first_expert + local_experts)
@@ -1635,6 +1668,7 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 f"moe_intermediate_size={args.moe_intermediate_size}, "
                 f"num_experts={args.num_experts}, "
                 f"num_topk={args.num_topk}, "
+                f"topk_drop_col={args.topk_drop_col}, "
                 f"weight_format={args.weight_format}, "
                 f"quant={args.quant}, activation={args.activation}, "
                 f"beta={args.beta}, linear_beta={args.linear_beta}, "
@@ -1848,27 +1882,13 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 small_profile_results.append(result)
             return result
 
-        (
-            small_durations,
-            small_event_names,
-            _,
-            small_step_durations,
-            _,
-        ) = profile_npu_event_sequences(
+        small_durations, _, _, small_step_durations, _ = profile_npu_event_sequences(
             small_profile_fn,
             SMALL_OP_EVENT_PATTERNS,
             num_warmups=args.num_warmups,
             num_tests=args.num_tests,
             suppress_kineto_output=True,
-            trace_path=None,
-            allow_no_match=False,
         )
-        if len(small_durations) == 0:
-            raise AssertionError(
-                "No matched NPU event sequence found for small-op. "
-                f"Patterns={SMALL_OP_EVENT_PATTERNS}. "
-                f"Discovered events={small_event_names}"
-            )
         small_stats = summarize_profile_durations(small_durations)
         small_breakdown_stats = summarize_profile_breakdown(small_step_durations)
         dist.barrier()
@@ -1901,27 +1921,13 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 fused_profile_results.append(result)
             return result
 
-        (
-            fused_durations,
-            fused_event_names,
-            _,
-            _,
-            _,
-        ) = profile_npu_event_sequences(
+        fused_durations, _, _, _, _ = profile_npu_event_sequences(
             fused_profile_fn,
             FUSED_EVENT_PATTERNS,
             num_warmups=args.num_warmups,
             num_tests=args.num_tests,
             suppress_kineto_output=True,
-            trace_path=None,
-            allow_no_match=False,
         )
-        if len(fused_durations) == 0:
-            raise AssertionError(
-                "No matched NPU event sequence found for fused. "
-                f"Patterns={FUSED_EVENT_PATTERNS}. "
-                f"Discovered events={fused_event_names}"
-            )
         fused_stats = summarize_profile_durations(fused_durations)
         dist.barrier()
 
@@ -2017,13 +2023,6 @@ def add_a3_arguments(parser):
         type=float,
         default=0.0,
         help="Probability of randomly dropping a top-k index (set to -1).",
-    )
-    parser.add_argument(
-        "--topk-drop-col",
-        dest="topk_drop_col",
-        type=int,
-        default=-1,
-        help="If >=0, drop this specific top-k column (set index to -1 for testing).",
     )
     parser.add_argument(
         "--debug",
@@ -2189,6 +2188,12 @@ def parse_args(argv=None):
     parser.add_argument(
         "--num-topk", type=int, default=6 if is_a5 else 8, help="Experts selected per token"
     )
+    parser.add_argument(
+        "--topk-drop-col",
+        type=int,
+        default=-1,
+        help="If >=0, drop this specific top-k column (set its fused expert ID to -1).",
+    )
     if is_a5:
         add_a5_arguments(parser)
     else:
@@ -2202,6 +2207,10 @@ def parse_args(argv=None):
         parser.error("--num-topk must be in [1, --num-experts]")
     if args.num_token_jitter < 0:
         parser.error("--num-token-jitter must be non-negative")
+    if not -1 <= args.topk_drop_col < args.num_topk:
+        parser.error("--topk-drop-col must be -1 or a valid top-k column")
+    if args.topk_drop_col >= 0 and args.num_topk == 1:
+        parser.error("fixed-column drop requires --num-topk greater than 1")
     if is_a5:
         validate_a5_args(args, parser)
     else:
@@ -2209,10 +2218,6 @@ def parse_args(argv=None):
             parser.error("--num-tokens must be at most 256 when using --num-token-jitter")
         if not 0 <= args.topk_drop_prob <= 1:
             parser.error("--topk-drop-prob must be in [0, 1]")
-        if not -1 <= args.topk_drop_col < args.num_topk:
-            parser.error("--topk-drop-col must be -1 or a valid top-k column")
-        if args.topk_drop_col >= 0 and args.num_topk == 1:
-            parser.error("fixed-column drop requires --num-topk greater than 1")
     return args
 
 
