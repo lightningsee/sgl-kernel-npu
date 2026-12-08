@@ -1180,10 +1180,7 @@ def validate_random_profile_results(
             [result[1] for result in fused_results], "random profile fused counts"
         )
 
-        first_formal_small = None
-        first_formal_fused = None
-        first_formal_counts = None
-        first_formal_fused_counts = None
+        first_formal = None
         for test_idx in range(args.num_tests):
             result_idx = args.num_warmups + test_idx
             case = profile_cases[result_idx]
@@ -1203,45 +1200,27 @@ def validate_random_profile_results(
             )
             same_round_error = None
 
-            small_cross_error = None
-            fused_cross_error = None
-            counts_cross_error = None
-            fused_counts_cross_error = None
+            fixed_cross_details = None
             if case.get("fixed_values", False):
-                if first_formal_small is None:
-                    first_formal_small = valid_small_output.float().clone()
-                    first_formal_fused = valid_fused_output.float().clone()
-                    first_formal_counts = small_counts.clone()
-                    first_formal_fused_counts = fused_counts.clone()
+                comparisons = (
+                    ("small", valid_small_output.float(), {"atol": 0.0, "rtol": 0.0}),
+                    ("fused", valid_fused_output.float(), {"atol": 0.0, "rtol": 0.0}),
+                    ("small_counts", small_counts, {}),
+                    ("fused_counts", fused_counts, {}),
+                )
+                if first_formal is None:
+                    first_formal = {name: tensor.clone() for name, tensor, _ in comparisons}
                 else:
-                    try:
-                        torch.testing.assert_close(
-                            valid_small_output.float(),
-                            first_formal_small,
-                            atol=0.0,
-                            rtol=0.0,
+                    cross_errors = dict.fromkeys(first_formal)
+                    for name, tensor, tolerance in comparisons:
+                        try:
+                            torch.testing.assert_close(tensor, first_formal[name], **tolerance)
+                        except Exception as exc:
+                            cross_errors[name] = str(exc).splitlines()[0]
+                    if any(cross_errors.values()):
+                        fixed_cross_details = ", ".join(
+                            f"{name}={error!r}" for name, error in cross_errors.items()
                         )
-                    except Exception as exc:
-                        small_cross_error = str(exc).splitlines()[0]
-                    try:
-                        torch.testing.assert_close(
-                            valid_fused_output.float(),
-                            first_formal_fused,
-                            atol=0.0,
-                            rtol=0.0,
-                        )
-                    except Exception as exc:
-                        fused_cross_error = str(exc).splitlines()[0]
-                    try:
-                        torch.testing.assert_close(small_counts, first_formal_counts)
-                    except Exception as exc:
-                        counts_cross_error = str(exc).splitlines()[0]
-                    try:
-                        torch.testing.assert_close(
-                            fused_counts, first_formal_fused_counts
-                        )
-                    except Exception as exc:
-                        fused_counts_cross_error = str(exc).splitlines()[0]
 
             try:
                 assert small_output.shape == (padded_num_tokens, args.hidden)
@@ -1266,18 +1245,8 @@ def validate_random_profile_results(
                         raise AssertionError(
                             f"small_vs_fused mismatch: {same_round_error}"
                         ) from exc
-                if (
-                    small_cross_error
-                    or fused_cross_error
-                    or counts_cross_error
-                    or fused_counts_cross_error
-                ):
-                    raise AssertionError(
-                        "fixed-value cross-iteration mismatch: "
-                        f"small={small_cross_error!r}, fused={fused_cross_error!r}, "
-                        f"small_counts={counts_cross_error!r}, "
-                        f"fused_counts={fused_counts_cross_error!r}"
-                    )
+                if fixed_cross_details is not None:
+                    raise AssertionError(f"fixed-value cross-iteration mismatch: {fixed_cross_details}")
             except Exception as exc:
                 local_error = (
                     f"[rank {rank}] profile accuracy failed: "
@@ -1293,18 +1262,8 @@ def validate_random_profile_results(
                     f"fused_counts={fused_counts.cpu().tolist()}, "
                     f"comparison={'small_vs_fused' if same_round_error else 'profile'}: {exc}"
                 )
-                if (
-                    small_cross_error
-                    or fused_cross_error
-                    or counts_cross_error
-                    or fused_counts_cross_error
-                ):
-                    local_error += (
-                        f", fixed_cross_iteration={{small={small_cross_error!r}, "
-                        f"fused={fused_cross_error!r}, "
-                        f"small_counts={counts_cross_error!r}, "
-                        f"fused_counts={fused_counts_cross_error!r}}}"
-                    )
+                if fixed_cross_details is not None:
+                    local_error += f", fixed_cross_iteration={{{fixed_cross_details}}}"
                 break
     except Exception as exc:
         local_error = f"[rank {rank}] random profile validation setup failed: {exc}"
@@ -1457,52 +1416,29 @@ def print_profile_summary(
     )
 
 
-def print_per_rank_profile_tables(
-    gathered_small,
-    gathered_small_breakdown,
-    gathered_fused,
-):
-    world_size = 0
-    if gathered_small is not None:
-        world_size = len(gathered_small)
-    elif gathered_fused is not None:
-        world_size = len(gathered_fused)
+def print_per_rank_profile_tables(gathered_small, gathered_small_breakdown, gathered_fused):
+    for rank_idx, (small, breakdown, fused) in enumerate(
+        zip(gathered_small, gathered_small_breakdown, gathered_fused)
+    ):
+        small_stats = tuple(small.cpu().tolist())
+        fused_stats = tuple(fused.cpu().tolist())
+        print_stats_table(
+            f"small-op breakdown (rank {rank_idx}):",
+            build_small_rows(small_stats, [tuple(row) for row in breakdown.cpu().tolist()]),
+        )
+        print_stats_table(
+            f"fused buffer path (rank {rank_idx}):",
+            [("fused", fused_stats, 100.0)],
+        )
 
-    for rank_idx in range(world_size):
-        small_stats = None
-        fused_stats = None
-
-        if gathered_small is not None:
-            small_stats = tuple(
-                float(v) for v in gathered_small[rank_idx].cpu().tolist()
-            )
-            small_breakdown_stats = [
-                tuple(float(v) for v in stats_values)
-                for stats_values in gathered_small_breakdown[rank_idx].cpu().tolist()
-            ]
-            print_stats_table(
-                f"small-op breakdown (rank {rank_idx}):",
-                build_small_rows(small_stats, small_breakdown_stats),
-            )
-
-        if gathered_fused is not None:
-            fused_stats = tuple(
-                float(v) for v in gathered_fused[rank_idx].cpu().tolist()
-            )
-            print_stats_table(
-                f"fused buffer path (rank {rank_idx}):",
-                [("fused", fused_stats, 100.0)],
-            )
-
-        if small_stats is not None and fused_stats is not None:
-            speedup = small_stats[0] / fused_stats[0]
-            delta_pct = (fused_stats[0] - small_stats[0]) / small_stats[0] * 100.0
-            print(
-                f"[rank {rank_idx}] small_total_avg_us={small_stats[0] * 1e6:.2f}, "
-                f"fused_avg_us={fused_stats[0] * 1e6:.2f}, "
-                f"speedup={speedup:.4f}x, delta_pct={delta_pct:.2f}%",
-                flush=True,
-            )
+        speedup = small_stats[0] / fused_stats[0]
+        delta_pct = (fused_stats[0] - small_stats[0]) / small_stats[0] * 100.0
+        print(
+            f"[rank {rank_idx}] small_total_avg_us={small_stats[0] * 1e6:.2f}, "
+            f"fused_avg_us={fused_stats[0] * 1e6:.2f}, "
+            f"speedup={speedup:.4f}x, delta_pct={delta_pct:.2f}%",
+            flush=True,
+        )
 
 
 def print_fused_counts_table(gathered_fused_counts: List[torch.Tensor]):
