@@ -616,29 +616,15 @@ def check_a3_fused_moe(
         barrier_comm_profiling=True,
     )
 
-    local_results = torch.tensor(
-        [
-            *summarize_profile_breakdown(baseline_steps),
-            summarize_profile_durations(baseline_times),
-            summarize_profile_durations(fused_times),
-        ],
-        dtype=torch.float32,
-        device="npu",
-    )
     # Gather after both profiling windows have closed.
-    gathered_results = [
-        torch.empty_like(local_results) for _ in range(dist.get_world_size())
-    ]
-    dist.all_gather(gathered_results, local_results)
+    profile_stats = gather_profile_stats(
+        rank,
+        summarize_profile_breakdown(baseline_steps),
+        summarize_profile_durations(baseline_times),
+        summarize_profile_durations(fused_times),
+    )
     if rank == 0:
-        results_by_rank = torch.stack(gathered_results)
-        print_profile_summary(
-            "A3",
-            A3_BASELINE_STAGE_LABELS,
-            results_by_rank[:, :-2],
-            results_by_rank[:, -2],
-            results_by_rank[:, -1],
-        )
+        print_profile_summary("A3", A3_BASELINE_STAGE_LABELS, *profile_stats)
 
 
 # ======================== Distributed Entry ========================
@@ -1329,6 +1315,17 @@ def summarize_profile_breakdown(step_durations_s) -> List[Tuple[float, float, fl
     ]
 
 
+def gather_profile_stats(rank, breakdown_stats, small_stats, fused_stats):
+    local = torch.tensor(
+        [*breakdown_stats, small_stats, fused_stats], dtype=torch.float32, device="npu"
+    )
+    gathered = [torch.empty_like(local) for _ in range(dist.get_world_size())]
+    dist.all_gather(gathered, local)
+    if rank == 0:
+        by_rank = torch.stack(gathered)
+        return by_rank[:, :-2], by_rank[:, -2], by_rank[:, -1]
+
+
 def print_comm_overlap_rate(small_time, fused_time, dispatch_avg, combine_avg):
     # Communication overlap rate is reported as a coarse derived metric using
     # mean-over-ranks averages:
@@ -1881,44 +1878,28 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
             )
             dist.barrier()
 
-        small_stats_tensor = torch.tensor(small_stats, dtype=torch.float32, device="npu")
-        small_breakdown_tensor = torch.tensor(
-            small_breakdown_stats, dtype=torch.float32, device="npu"
+        profile_stats = gather_profile_stats(
+            rank, small_breakdown_stats, small_stats, fused_stats
         )
-        fused_stats_tensor = torch.tensor(fused_stats, dtype=torch.float32, device="npu")
-        gathered_small = [torch.empty_like(small_stats_tensor) for _ in range(world_size)]
-        gathered_small_breakdown = [
-            torch.empty_like(small_breakdown_tensor) for _ in range(world_size)
-        ]
-        gathered_fused = [torch.empty_like(fused_stats_tensor) for _ in range(world_size)]
-        dist.all_gather(gathered_small, small_stats_tensor)
-        dist.all_gather(gathered_small_breakdown, small_breakdown_tensor)
-        dist.all_gather(gathered_fused, fused_stats_tensor)
-
         if rank == 0:
-            print_profile_summary(
-                "A5",
-                SMALL_OP_EVENT_LABELS,
-                torch.stack(gathered_small_breakdown),
-                torch.stack(gathered_small),
-                torch.stack(gathered_fused),
-            )
+            breakdown_by_rank, small_by_rank, fused_by_rank = profile_stats
+            print_profile_summary("A5", SMALL_OP_EVENT_LABELS, *profile_stats)
             if args.single_active_rank is not None:
                 active_rank = args.single_active_rank
                 print_stats_table(
                     f"small-op breakdown (active rank {active_rank}):",
                     build_small_rows(
-                        tuple(gathered_small[active_rank].tolist()),
-                        [tuple(row) for row in gathered_small_breakdown[active_rank].tolist()],
+                        tuple(small_by_rank[active_rank].tolist()),
+                        [tuple(row) for row in breakdown_by_rank[active_rank].tolist()],
                     ),
                 )
                 print_stats_table(
                     f"fused buffer path (active rank {active_rank}):",
-                    [("fused", tuple(gathered_fused[active_rank].tolist()), 100.0)],
+                    [("fused", tuple(fused_by_rank[active_rank].tolist()), 100.0)],
                 )
             if args.print_per_rank_profile:
                 print_per_rank_profile_tables(
-                    gathered_small, gathered_small_breakdown, gathered_fused
+                    small_by_rank, breakdown_by_rank, fused_by_rank
                 )
     except Exception as exc:
         pending_exc = exc
