@@ -387,11 +387,7 @@ function configure_soc_version()
                 export ASCEND_COMPUTE_UNIT="ascend950"
                 ;;
             Ascend960 )
-                case "${DEEPEP_OP_SOC_VERSION,,}" in
-                    ascend960dt* ) export ASCEND_COMPUTE_UNIT="ascend960dt" ;;
-                    ascend960pr* ) export ASCEND_COMPUTE_UNIT="ascend960pr" ;;
-                    * ) export ASCEND_COMPUTE_UNIT="ascend960" ;;
-                esac
+                export ASCEND_COMPUTE_UNIT="ascend960"
                 ;;
         esac
     fi

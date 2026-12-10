@@ -62,10 +62,6 @@ npu_op_package_add(${package_name}
     LIBRARY ascendc_kernels
 )
 
-if(DEEPEP_FUSED_MOE_1C1V)
-    list(APPEND _FUSED_DEEP_MOE_KERNEL_OPTS -DDEEPEP_FUSED_MOE_1C1V)
-endif()
-
 npu_op_kernel_options("" ALL OPTIONS
     -DASCENDC_DUMP=0
     --cce-auto-sync=off

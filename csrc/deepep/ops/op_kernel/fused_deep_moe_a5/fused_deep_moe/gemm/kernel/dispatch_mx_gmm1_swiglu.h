@@ -238,7 +238,7 @@ public:
 
     // Methods
     CATLASS_DEVICE
-#if defined(DEEPEP_FUSED_MOE_1C1V)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
     explicit DispatchMxGmm1Swiglu(uint32_t activeAivNum) : aivNum(activeAivNum)
 #else
     DispatchMxGmm1Swiglu()
@@ -250,13 +250,13 @@ public:
         aicNum = aiCoreGroupNum;
         if ASCEND_IS_AIC {
             aicIdx = AscendC::GetBlockIdx();
-#if !defined(DEEPEP_FUSED_MOE_1C1V)
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 9201 && __NPU_ARCH__ != 9202)
             aivNum = aiCoreGroupNum * SUB_AIV_NUM;  // 1C2V
 #endif
         }
         if ASCEND_IS_AIV {
             aivIdx = AscendC::GetBlockIdx();
-#if !defined(DEEPEP_FUSED_MOE_1C1V)
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 9201 && __NPU_ARCH__ != 9202)
             aivNum = aiCoreGroupNum * subBlockNum;
 #endif
         }

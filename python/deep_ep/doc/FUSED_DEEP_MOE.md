@@ -24,7 +24,7 @@ English | [中文](#中文)
 | Ascend950 (A5) | `bash build.sh -a deepep Ascend950` | 1C2V |
 | Ascend960 (A6) | `bash build.sh -a deepep Ascend960` | 1C1V |
 
-The Ascend960 target uses the same Python call and the MX tensor and return-value contract described below for A5. The build defines `DEEPEP_USE_MX_FUSED_MOE` for both targets to select the shared MX path. On Ascend960, `DEEPEP_FUSED_MOE_1C1V` selects one AIV per block in host tiling and the kernel launch. Ascend960 compilation, on-device accuracy, and performance validation are pending.
+The Ascend960 target uses the same Python call and the MX tensor and return-value contract described below for A5. The build defines `DEEPEP_USE_MX_FUSED_MOE` for both targets to select the shared MX path. Host tiling and the kernel entry select one AIV per block for both Ascend960 architectures, DAV_9201 and DAV_9202. Ascend960 compilation, on-device accuracy, and performance validation are pending.
 
 ### Introduction
 
@@ -212,7 +212,7 @@ output, expert_token_nums = buffer.fused_deep_moe(
 | Ascend950（A5） | `bash build.sh -a deepep Ascend950` | 1C2V |
 | Ascend960（A6） | `bash build.sh -a deepep Ascend960` | 1C1V |
 
-Ascend960 沿用相同的 Python 调用方式，以及下文 A5 路径的 MX 张量和返回值约定。构建时两个目标都定义 `DEEPEP_USE_MX_FUSED_MOE`，选用共用的 MX 实现。Ascend960 另外定义 `DEEPEP_FUSED_MOE_1C1V`，使 host tiling 和 kernel 启动都按每个 block 一个 AIV 配置。Ascend960 的编译、上板精度和性能仍待验证。
+Ascend960 沿用相同的 Python 调用方式，以及下文 A5 路径的 MX 张量和返回值约定。构建时两个目标都定义 `DEEPEP_USE_MX_FUSED_MOE`，选用共用的 MX 实现。对于 Ascend960 的 DAV_9201 和 DAV_9202 架构，host tiling 和 kernel 启动都按每个 block 一个 AIV 配置。Ascend960 的编译、上板精度和性能仍待验证。
 
 ### 介绍
 

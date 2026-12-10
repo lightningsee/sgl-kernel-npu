@@ -960,17 +960,22 @@ static ge::graphStatus FusedDeepMoeTilingFuncImpl(gert::TilingContext &context)
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context.GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
     uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
-#if defined(DEEPEP_FUSED_MOE_1C1V)
+#if defined(__DAV_C310__)
+    OPS_ERR_IF(aicNum == 0 || aivNum != aicNum * 2,
+               OPS_LOG_E(nodeName, "A5 fused requires 1C2V, but got aicNum=%u and aivNum=%u.", aicNum, aivNum),
+               return ge::GRAPH_FAILED);
+    tilingData->fusedDeepMoeInfo.aivNum = aivNum;
+#else
+    const auto npuArch = ascendcPlatform.GetCurNpuArch();
+    OPS_ERR_IF(npuArch != NpuArch::DAV_9201 && npuArch != NpuArch::DAV_9202,
+               OPS_LOG_E(nodeName, "FusedDeepMoe 1C1V requires DAV_9201 or DAV_9202, but got arch=%u.",
+                         static_cast<uint32_t>(npuArch)),
+               return ge::GRAPH_FAILED);
     OPS_ERR_IF(aicNum == 0 || aivNum < aicNum,
                OPS_LOG_E(nodeName, "FusedDeepMoe 1C1V requires %u AIVs for %u blocks, but %u are available.", aicNum,
                          aicNum, aivNum),
                return ge::GRAPH_FAILED);
     tilingData->fusedDeepMoeInfo.aivNum = aicNum;
-#else
-    OPS_ERR_IF(aicNum == 0 || aivNum != aicNum * 2,
-               OPS_LOG_E(nodeName, "A5 fused requires 1C2V, but got aicNum=%u and aivNum=%u.", aicNum, aivNum),
-               return ge::GRAPH_FAILED);
-    tilingData->fusedDeepMoeInfo.aivNum = aivNum;
 #endif
     tilingData->fusedDeepMoeInfo.aicNum = aicNum;
     OPS_ERR_IF(CheckData(nodeName, *tilingData) != ge::GRAPH_SUCCESS, OPS_LOG_E(nodeName, "CheckData failed."),

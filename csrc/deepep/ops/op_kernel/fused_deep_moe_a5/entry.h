@@ -34,7 +34,7 @@ fused_deep_moe(GM_ADDR x, GM_ADDR expert_ids, GM_ADDR gmm1_weight, GM_ADDR gmm1_
 {
     icache_preload(8);
     REGISTER_TILING_DEFAULT(FusedDeepMoeTilingData);
-#if defined(DEEPEP_FUSED_MOE_1C1V)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
 #else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);

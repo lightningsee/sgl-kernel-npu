@@ -22,9 +22,6 @@ endif()
 if("${ASCEND_COMPUTE_UNIT}" MATCHES "^ascend950")
     list(APPEND op_codegen_options -D__DAV_C310__)
 endif()
-if(DEEPEP_FUSED_MOE_1C1V)
-    list(APPEND op_codegen_options -DDEEPEP_FUSED_MOE_1C1V)
-endif()
 
 #1、使用npu_op_code_gen生成aclnn单算子调用代码、入图所需的原型定义代码等。
 npu_op_code_gen(
@@ -95,10 +92,6 @@ if(DEEPEP_USE_MX_FUSED_MOE)
     target_compile_definitions(cust_opapi PRIVATE DEEPEP_USE_MX_FUSED_MOE)
     target_compile_definitions(cust_op_proto PRIVATE DEEPEP_USE_MX_FUSED_MOE)
     target_compile_definitions(cust_optiling PRIVATE DEEPEP_USE_MX_FUSED_MOE)
-endif()
-if(DEEPEP_FUSED_MOE_1C1V)
-    target_compile_definitions(cust_op_proto PRIVATE DEEPEP_FUSED_MOE_1C1V)
-    target_compile_definitions(cust_optiling PRIVATE DEEPEP_FUSED_MOE_1C1V)
 endif()
 
 #5、使用npu_op_package_add添加上述Host侧库到对应package中。
