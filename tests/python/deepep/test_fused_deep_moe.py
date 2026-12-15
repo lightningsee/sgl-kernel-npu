@@ -2016,6 +2016,12 @@ def add_a3_arguments(parser):
 
 def add_a5_arguments(parser):
     parser.add_argument(
+        "--quant",
+        choices=MX_QUANT_MODE_NAMES,
+        default="fp8_e4m3",
+        help="A5 MX quantization format.",
+    )
+    parser.add_argument(
         "--single-active-rank",
         type=int,
         help="Optional special-case mode: only this rank uses 1 real token and every other rank uses 0 tokens.",
@@ -2140,35 +2146,34 @@ def detect_test_platform():
 def parse_args(argv=None):
     if argv is None:
         argv = sys.argv[1:]
-    quant_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    quant_parser.add_argument(
-        "--quant",
-        choices=MX_QUANT_MODE_NAMES,
-        help="A5 MX format (defaults to fp8_e4m3 on A5). A3 uses INT8.",
-    )
-    selection, _ = quant_parser.parse_known_args(argv)
-    if "-h" in argv or "--help" in argv:
-        # Both help views work without initializing an NPU.
-        platform = "a5" if selection.quant is not None else "a3"
-    else:
-        try:
-            platform = detect_test_platform()
-        except (RuntimeError, ValueError) as exc:
-            quant_parser.error(f"Could not select a test platform: {exc}")
-    is_a5 = platform == "a5"
-
     parser = argparse.ArgumentParser(
         description="Detect the NPU platform and compare FusedDeepMoe with its small-op baseline.",
-        epilog="Pass --quant fp8_e4m3 --help for A5 options.",
-        parents=[quant_parser],
         allow_abbrev=False,
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    try:
+        platform = detect_test_platform()
+    except (AssertionError, RuntimeError, ValueError) as exc:
+        if "-h" not in argv and "--help" not in argv:
+            parser.error(f"Could not select a test platform: {exc}")
+        platform = None
+        parser.epilog = (
+            "No supported NPU detected. Options for both platforms are shown."
+        )
+
+    defaults = {
+        "a3": (16, 256, 4096, 256, 8),
+        "a5": (8, 32, 3072, 64, 6),
+        None: (argparse.SUPPRESS,) * 5,
+    }
+    num_processes, num_tokens, intermediate_size, num_experts, num_topk = defaults[
+        platform
+    ]
     parser.add_argument(
-        "--num-processes", type=int, default=8 if is_a5 else 16, help="Number of ranks"
+        "--num-processes", type=int, default=num_processes, help="Number of ranks"
     )
     parser.add_argument(
-        "--num-tokens", type=int, default=32 if is_a5 else 256, help="Tokens per rank"
+        "--num-tokens", type=int, default=num_tokens, help="Tokens per rank"
     )
     parser.add_argument(
         "--num-token-jitter",
@@ -2182,19 +2187,19 @@ def parse_args(argv=None):
     parser.add_argument(
         "--moe-intermediate-size",
         type=int,
-        default=3072 if is_a5 else 4096,
+        default=intermediate_size,
         help="Per-expert intermediate size",
     )
     parser.add_argument(
         "--num-experts",
         type=int,
-        default=64 if is_a5 else 256,
+        default=num_experts,
         help="Total routed experts",
     )
     parser.add_argument(
         "--num-topk",
         type=int,
-        default=6 if is_a5 else 8,
+        default=num_topk,
         help="Experts selected per token",
     )
     parser.add_argument(
@@ -2203,17 +2208,12 @@ def parse_args(argv=None):
         default=-1,
         help="If >=0, drop this specific top-k column (set its fused expert ID to -1).",
     )
-    if is_a5:
-        add_a5_arguments(parser)
-    else:
-        add_a3_arguments(parser)
-
+    if platform != "a5":
+        add_a3_arguments(parser.add_argument_group("A3 INT8 options"))
+    if platform != "a3":
+        add_a5_arguments(parser.add_argument_group("A5 MX options"))
     args = parser.parse_args(argv)
     args.platform = platform
-    if is_a5:
-        args.quant = args.quant or "fp8_e4m3"
-    elif args.quant is not None:
-        parser.error("--quant selects an A5 MX format; the detected A3 uses INT8")
     for name in (
         "num_processes",
         "num_tokens",
@@ -2231,7 +2231,7 @@ def parse_args(argv=None):
         parser.error("--topk-drop-col must be -1 or a valid top-k column")
     if args.topk_drop_col >= 0 and args.num_topk == 1:
         parser.error("fixed-column drop requires --num-topk greater than 1")
-    if is_a5:
+    if platform == "a5":
         validate_a5_args(args, parser)
     else:
         if args.num_token_jitter and args.num_tokens > 256:
