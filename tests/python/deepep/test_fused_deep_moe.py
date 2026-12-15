@@ -4,6 +4,7 @@ import argparse
 import math
 import os
 import random
+import sys
 import traceback
 from typing import Dict, List, Optional, Tuple
 
@@ -2126,18 +2127,38 @@ def validate_a5_args(args, parser):
         parser.error("--hidden must be even when --quant is fp4_e2m1")
 
 
+def detect_test_platform():
+    device_name = torch_npu.npu.get_device_name(0)
+    soc_name = device_name.strip().lower()
+    if soc_name.startswith(("ascend910_93", "ascend910c")):
+        return "a3"
+    if soc_name.startswith("ascend950"):
+        return "a5"
+    raise ValueError(f"Unsupported NPU {device_name!r}; expected Ascend A3 or A5.")
+
+
 def parse_args(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
     quant_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     quant_parser.add_argument(
         "--quant",
         choices=MX_QUANT_MODE_NAMES,
-        help="Select the A5 MX path. Omit this option for A3 INT8.",
+        help="A5 MX format (defaults to fp8_e4m3 on A5). A3 uses INT8.",
     )
     selection, _ = quant_parser.parse_known_args(argv)
-    is_a5 = selection.quant is not None
+    if "-h" in argv or "--help" in argv:
+        # Both help views work without initializing an NPU.
+        platform = "a5" if selection.quant is not None else "a3"
+    else:
+        try:
+            platform = detect_test_platform()
+        except (RuntimeError, ValueError) as exc:
+            quant_parser.error(f"Could not select a test platform: {exc}")
+    is_a5 = platform == "a5"
 
     parser = argparse.ArgumentParser(
-        description="Compare FusedDeepMoe with the platform's small-op baseline.",
+        description="Detect the NPU platform and compare FusedDeepMoe with its small-op baseline.",
         epilog="Pass --quant fp8_e4m3 --help for A5 options.",
         parents=[quant_parser],
         allow_abbrev=False,
@@ -2188,6 +2209,11 @@ def parse_args(argv=None):
         add_a3_arguments(parser)
 
     args = parser.parse_args(argv)
+    args.platform = platform
+    if is_a5:
+        args.quant = args.quant or "fp8_e4m3"
+    elif args.quant is not None:
+        parser.error("--quant selects an A5 MX format; the detected A3 uses INT8")
     for name in (
         "num_processes",
         "num_tokens",
@@ -2219,7 +2245,7 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
-    worker = run_a5 if args.quant is not None else run_a3
+    worker = run_a5 if args.platform == "a5" else run_a3
     torch.multiprocessing.spawn(
         worker, args=(args.num_processes, args), nprocs=args.num_processes
     )
