@@ -6,7 +6,8 @@ import os
 import random
 import sys
 import traceback
-from typing import Dict, List, Optional, Tuple
+from itertools import repeat
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -33,6 +34,41 @@ def get_jittered_num_tokens(num_tokens, jitter, rank):
         return num_tokens
     rng = random.Random(NUM_TOKEN_JITTER_SEED + rank)
     return max(1, min(256, num_tokens + rng.randint(-jitter, jitter)))
+
+
+def parse_destination_ranks(value):
+    if not value:
+        return None
+    try:
+        ranks = tuple(
+            dict.fromkeys(int(rank) for rank in value.split(",") if rank.strip())
+        )
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "Expected a comma-separated list of ranks, e.g. 1,3,5."
+        ) from exc
+    if not ranks:
+        raise argparse.ArgumentTypeError("Specify at least one destination rank.")
+    return ranks
+
+
+def get_destination_experts(dst_ranks, num_experts, world_size, num_topk):
+    if dst_ranks is None:
+        return range(num_experts)
+    if any(not 0 <= rank < world_size for rank in dst_ranks):
+        raise ValueError(f"--dst-ranks must be in [0, {world_size - 1}]: {dst_ranks}")
+    experts_per_rank = num_experts // world_size
+    candidate_experts = tuple(
+        expert
+        for rank in dst_ranks
+        for expert in range(rank * experts_per_rank, (rank + 1) * experts_per_rank)
+    )
+    if num_topk > len(candidate_experts):
+        raise ValueError(
+            f"--num-topk={num_topk} exceeds the {len(candidate_experts)} "
+            f"eligible experts on --dst-ranks={dst_ranks}."
+        )
+    return candidate_experts
 
 
 def print_rank_timing_table(platform, stage_labels, rank_times_s):
@@ -381,58 +417,22 @@ def check_a3_fused_moe(
     x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="npu")
 
     # ----- Routing(topk_idx) -----
-    valid_experts = None
-    num_candidate_experts = num_experts
-    if args.active_ranks:
-        try:
-            active_ranks = [
-                int(r.strip()) for r in args.active_ranks.split(",") if r.strip()
-            ]
-        except ValueError:
-            raise ValueError(
-                f"Invalid value in --active-ranks: {args.active_ranks}. "
-                f"Must be a comma-separated list of integers, e.g., '0,1,3'."
-            )
-
-        active_ranks = list(dict.fromkeys(active_ranks))
-        if any(r < 0 or r >= num_ranks for r in active_ranks):
-            raise ValueError(
-                f"Invalid rank in --active-ranks: {active_ranks}. "
-                f"Ranks must be in range [0, {num_ranks - 1}]."
-            )
-
-        if not active_ranks:
-            raise ValueError(
-                "Parsed --active-ranks is empty. Provide at least one valid rank."
-            )
-
-        experts_per_rank = num_experts // num_ranks
-        num_candidate_experts = experts_per_rank * len(active_ranks)
-        if num_topk > num_candidate_experts:
-            raise ValueError(
-                f"--num-topk={num_topk} exceeds the {num_candidate_experts} "
-                f"eligible experts on --active-ranks={active_ranks}."
-            )
-        valid_experts = torch.cat(
-            [
-                torch.arange(
-                    r * experts_per_rank, (r + 1) * experts_per_rank, device="npu"
-                )
-                for r in active_ranks
-            ]
-        )
-        if rank == 0:
-            print(
-                f"[config] active_ranks={active_ranks}, valid_experts={num_candidate_experts}",
-                flush=True,
-            )
-
+    candidate_experts = get_destination_experts(
+        args.dst_ranks, num_experts, num_ranks, num_topk
+    )
     scores = torch.randn(
-        (num_tokens, num_candidate_experts), dtype=torch.float32, device="npu"
+        (num_tokens, len(candidate_experts)), dtype=torch.float32, device="npu"
     )
     topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=True).indices
-    if valid_experts is not None:
-        topk_idx = valid_experts[topk_idx]
+    if args.dst_ranks is not None:
+        topk_idx = torch.tensor(candidate_experts, dtype=torch.int64, device="npu")[
+            topk_idx
+        ]
+        if rank == 0:
+            print(
+                f"[config] dst_ranks={args.dst_ranks}, valid_experts={len(candidate_experts)}",
+                flush=True,
+            )
 
     # ----- Weights -----
     (w13, w13_scale, w2, w2_scale), (w13_f, w13s_f, w2_f, w2s_f) = prepare_all_weights(
@@ -783,13 +783,12 @@ def maybe_cast_weight_to_nz(
     # fallback for torch_npu versions that do not expose Format.FRACTAL_NZ.
     npu_format = getattr(torch_npu, "Format", None)
     fractal_nz = getattr(npu_format, "FRACTAL_NZ", 29)
+    packed_fp4 = args.quant == "fp4_e2m1"
+    cast_input = weight if packed_fp4 else weight.view(origin_dtype)
     try:
-        if args.quant == "fp4_e2m1":
-            weight = torch_npu.npu_format_cast(weight, fractal_nz)
-        else:
-            weight = torch_npu.npu_format_cast(weight.view(origin_dtype), fractal_nz)
+        weight = torch_npu.npu_format_cast(cast_input, fractal_nz)
     except RuntimeError as exc:
-        if args.quant == "fp4_e2m1":
+        if packed_fp4:
             raise RuntimeError(
                 "FP4-NZ input construction is unavailable in this CANN/PTA "
                 "environment: packed FP4 npu_format_cast failed. "
@@ -804,7 +803,7 @@ def maybe_cast_weight_to_nz(
             f"FP4/quantized NZ construction produced format {format_code}, "
             f"expected FRACTAL_NZ({fractal_nz})"
         )
-    if args.quant == "fp4_e2m1":
+    if packed_fp4:
         expected_bytes = (
             ((logical_shape[2] + 63) // 64)
             * ((logical_shape[1] + 15) // 16)
@@ -842,6 +841,7 @@ def make_a5_inputs(
     world_size: int,
     local_num_tokens: int,
     token_prefix_before_rank: int,
+    candidate_experts: Sequence[int],
     args: argparse.Namespace,
 ) -> Dict[str, torch.Tensor]:
     quant_cfg = get_mx_quant_config(args.quant)
@@ -849,11 +849,11 @@ def make_a5_inputs(
     local_experts = args.num_experts // world_size
 
     x = torch.rand((local_num_tokens, args.hidden)).bfloat16().npu() * 2 - 1
-    if args.single_active_rank is not None and local_num_tokens > 0:
+    if args.single_source_rank is not None and local_num_tokens > 0:
         topk_rng = random.Random(SINGLE_ACTIVE_TOPK_SEED + rank)
         sampled_rows = [
             torch.tensor(
-                topk_rng.sample(range(args.num_experts), args.num_topk),
+                topk_rng.sample(candidate_experts, args.num_topk),
                 dtype=torch.int32,
             )
             for _ in range(local_num_tokens)
@@ -865,7 +865,12 @@ def make_a5_inputs(
             (token_prefix_before_rank + local_num_tokens) * args.num_topk,
             dtype=torch.int32,
         ).view(local_num_tokens, args.num_topk)
-        expert_ids = expert_ids.remainder(args.num_experts).npu()
+        expert_ids = expert_ids.remainder(len(candidate_experts))
+        if args.dst_ranks is not None:
+            expert_ids = torch.tensor(candidate_experts, dtype=torch.int32)[
+                expert_ids.long()
+            ]
+        expert_ids = expert_ids.npu()
     expert_scales = torch.rand(
         (local_num_tokens, args.num_topk), dtype=torch.float32
     ).npu()
@@ -974,6 +979,7 @@ def make_random_profile_cases(
     world_size: int,
     local_num_tokens: int,
     padded_num_tokens: int,
+    candidate_experts: Sequence[int],
     args: argparse.Namespace,
     total_case_count: Optional[int] = None,
 ) -> List[Dict[str, object]]:
@@ -1004,7 +1010,7 @@ def make_random_profile_cases(
         )
         if local_num_tokens > 0:
             sampled_rows = [
-                routing_rng.sample(range(args.num_experts), args.num_topk)
+                routing_rng.sample(candidate_experts, args.num_topk)
                 for _ in range(local_num_tokens)
             ]
             expert_ids = torch.tensor(sampled_rows, dtype=torch.int32).npu()
@@ -1039,6 +1045,7 @@ def make_fixed_profile_cases(
     world_size: int,
     local_num_tokens: int,
     padded_num_tokens: int,
+    candidate_experts: Sequence[int],
     args: argparse.Namespace,
 ) -> List[Dict[str, object]]:
     """Create distinct tensor storage with identical values for every profile call.
@@ -1054,6 +1061,7 @@ def make_fixed_profile_cases(
         world_size,
         local_num_tokens,
         padded_num_tokens,
+        candidate_experts,
         args,
         total_case_count=1,
     )[0]
@@ -1549,20 +1557,23 @@ def summarize_output_accuracy(reference, actual):
 def get_round_robin_expert_counts(
     num_tokens: int,
     num_topk: int,
-    num_experts: int,
+    candidate_experts: Sequence[int],
     first_expert: int,
     local_experts: int,
     drop_col: int = -1,
 ) -> List[int]:
-    # Global routing walks expert IDs from zero and wraps at num_experts.
-    full_cycles, remaining = divmod(num_tokens * num_topk, num_experts)
-    counts = [
-        full_cycles + int(expert_id < remaining)
-        for expert_id in range(first_expert, first_expert + local_experts)
-    ]
+    # Every complete rotation visits each eligible expert once.
+    num_slots = num_tokens * num_topk
+    pool_size = len(candidate_experts)
+    full_cycles, remaining = divmod(num_slots, pool_size)
+    counts = [0] * local_experts
+    for position, expert_id in enumerate(candidate_experts):
+        local_id = expert_id - first_expert
+        if 0 <= local_id < local_experts:
+            counts[local_id] = full_cycles + int(position < remaining)
     if drop_col >= 0:
-        for slot in range(drop_col, num_tokens * num_topk, num_topk):
-            local_id = slot % num_experts - first_expert
+        for slot in range(drop_col, num_slots, num_topk):
+            local_id = candidate_experts[slot % pool_size] - first_expert
             if 0 <= local_id < local_experts:
                 counts[local_id] -= 1
     return counts
@@ -1582,8 +1593,12 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         group_small = dist.new_group(ranks)
         buffer = Buffer(group_fused, low_latency_mode=True)
 
-        if args.single_active_rank is not None:
-            local_num_tokens = 1 if rank == args.single_active_rank else 0
+        candidate_experts = get_destination_experts(
+            args.dst_ranks, args.num_experts, world_size, args.num_topk
+        )
+        source_rank = args.single_source_rank
+        if source_rank is not None:
+            local_num_tokens = int(rank == source_rank)
         else:
             local_num_tokens = get_jittered_num_tokens(
                 args.num_tokens, args.num_token_jitter, rank
@@ -1607,6 +1622,7 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
             world_size,
             local_num_tokens,
             token_prefix_before_rank,
+            candidate_experts,
             args,
         )
         inputs = mask_a5_dropped_route(inputs, args.topk_drop_col)
@@ -1621,24 +1637,23 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         ).get_hccl_comm_name(rank)
         local_experts = args.num_experts // world_size
         first_expert = rank * local_experts
-        if args.single_active_rank is None:
+        if source_rank is None:
             expected_counts = get_round_robin_expert_counts(
                 real_global_bs,
                 args.num_topk,
-                args.num_experts,
+                candidate_experts,
                 first_expert,
                 local_experts,
                 drop_col=args.topk_drop_col,
             )
         else:
-            active_rank = args.single_active_rank
             if has_valid_tokens:
                 active_topk = inputs["expert_ids"][0].contiguous()
             else:
                 active_topk = torch.empty(
                     args.num_topk, dtype=torch.int32, device="npu"
                 )
-            dist.broadcast(active_topk, src=active_rank)
+            dist.broadcast(active_topk, src=source_rank)
             active_topk_experts = [
                 expert_id for expert_id in active_topk.tolist() if expert_id >= 0
             ]
@@ -1652,7 +1667,8 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 "Config: "
                 f"num_processes={num_processes}, "
                 f"base_num_tokens={args.num_tokens}, "
-                f"single_active_rank={args.single_active_rank}, "
+                f"single_source_rank={source_rank}, "
+                f"dst_ranks={args.dst_ranks}, "
                 f"num_token_jitter={args.num_token_jitter}, "
                 f"num_token_jitter_seed={NUM_TOKEN_JITTER_SEED}, "
                 f"per_rank_num_tokens={all_num_tokens}, "
@@ -1672,15 +1688,13 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 f"small_first_warmup_gmm_burn_in_repeats={SMALL_FIRST_WARMUP_GMM_BURN_IN_REPEATS}",
                 flush=True,
             )
-            if args.single_active_rank is not None:
-                inactive_ranks = [
-                    idx for idx in range(world_size) if idx != args.single_active_rank
+            if source_rank is not None:
+                empty_source_ranks = [
+                    idx for idx in range(world_size) if idx != source_rank
                 ]
                 print(
-                    "Special case: "
-                    f"single_active_rank={args.single_active_rank}, "
-                    f"active_rank={args.single_active_rank}, "
-                    f"inactive_ranks={inactive_ranks}",
+                    f"Single-source case: source_rank={source_rank}, "
+                    f"empty_source_ranks={empty_source_ranks}",
                     flush=True,
                 )
                 active_topk_ranks = [
@@ -1823,6 +1837,8 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
             return
 
         profile_cases = None
+        small_profile_inputs = repeat(small_op_inputs)
+        fused_profile_inputs = repeat(inputs)
         small_profile_results = []
         fused_profile_results = []
         if args.random_profile_cases or args.fixed_profile_cases:
@@ -1837,8 +1853,11 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 world_size,
                 local_num_tokens,
                 padded_num_tokens,
+                candidate_experts,
                 args,
             )
+            small_profile_inputs = (case["small_inputs"] for case in profile_cases)
+            fused_profile_inputs = (case["fused_inputs"] for case in profile_cases)
             # Keep random input construction outside both profiler regions.
             torch.npu.synchronize()
             if rank == 0:
@@ -1861,14 +1880,9 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 if small_profile_call_idx == 0 and args.num_warmups > 0
                 else 1
             )
-            profile_inputs = (
-                profile_cases[small_profile_call_idx]["small_inputs"]
-                if profile_cases is not None
-                else small_op_inputs
-            )
             small_profile_call_idx += 1
             result = run_small_op_baseline(
-                profile_inputs,
+                next(small_profile_inputs),
                 hcomm_name_small,
                 rank,
                 world_size,
@@ -1879,7 +1893,6 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
             )
             if profile_cases is not None:
                 small_profile_results.append(result)
-            return result
 
         small_durations, _, _, small_step_durations, _ = profile_npu_event_sequences(
             small_profile_fn,
@@ -1907,16 +1920,12 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
                 burn_in_lhs, burn_in_rhs = warmup_burn_in_buffers
                 for _ in range(SMALL_FIRST_WARMUP_GMM_BURN_IN_REPEATS):
                     _ = torch.matmul(burn_in_lhs, burn_in_rhs)
-            profile_inputs = (
-                profile_cases[fused_profile_call_idx]["fused_inputs"]
-                if profile_cases is not None
-                else inputs
-            )
             fused_profile_call_idx += 1
-            result = run_buffer_fused(buffer, profile_inputs, padded_num_tokens, args)
+            result = run_buffer_fused(
+                buffer, next(fused_profile_inputs), padded_num_tokens, args
+            )
             if profile_cases is not None:
                 fused_profile_results.append(result)
-            return result
 
         fused_durations, _, _, _, _ = profile_npu_event_sequences(
             fused_profile_fn,
@@ -1948,18 +1957,17 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
         if rank == 0:
             breakdown_by_rank, small_by_rank, fused_by_rank = profile_stats
             print_profile_summary("A5", SMALL_OP_EVENT_LABELS, *profile_stats)
-            if args.single_active_rank is not None:
-                active_rank = args.single_active_rank
+            if source_rank is not None:
                 print_stats_table(
-                    f"small-op breakdown (active rank {active_rank}):",
+                    f"small-op breakdown (source rank {source_rank}):",
                     build_small_rows(
-                        tuple(small_by_rank[active_rank].tolist()),
-                        [tuple(row) for row in breakdown_by_rank[active_rank].tolist()],
+                        tuple(small_by_rank[source_rank].tolist()),
+                        [tuple(row) for row in breakdown_by_rank[source_rank].tolist()],
                     ),
                 )
                 print_stats_table(
-                    f"fused buffer path (active rank {active_rank}):",
-                    [("fused", tuple(fused_by_rank[active_rank].tolist()), 100.0)],
+                    f"fused buffer path (source rank {source_rank}):",
+                    [("fused", tuple(fused_by_rank[source_rank].tolist()), 100.0)],
                 )
             if args.print_per_rank_profile:
                 print_per_rank_profile_tables(
@@ -1991,15 +1999,6 @@ def run_a5(local_rank: int, num_processes: int, args: argparse.Namespace):
 
 def add_a3_arguments(parser):
     parser.add_argument(
-        "--active-ranks",
-        type=str,
-        default="",
-        help=(
-            'Comma-separated ranks that will receive tokens, e.g. "0,1,3". '
-            "Repeated ranks count once. If empty, all ranks may receive tokens."
-        ),
-    )
-    parser.add_argument(
         "--topk-drop-prob",
         dest="topk_drop_prob",
         type=float,
@@ -2022,9 +2021,10 @@ def add_a5_arguments(parser):
         help="A5 MX quantization format.",
     )
     parser.add_argument(
+        "--single-source-rank",
         "--single-active-rank",
         type=int,
-        help="Optional special-case mode: only this rank uses 1 real token and every other rank uses 0 tokens.",
+        help="Only this source rank has 1 real token. All other sources have 0 tokens.",
     )
     parser.add_argument(
         "--num-warmups",
@@ -2105,16 +2105,16 @@ def validate_a5_args(args, parser):
     gmm1_hidden = 2 * args.moe_intermediate_size
     if args.num_experts % args.num_processes != 0:
         parser.error("--num-experts must be divisible by --num-processes")
-    if args.single_active_rank is not None and not (
-        0 <= args.single_active_rank < args.num_processes
+    if args.single_source_rank is not None and not (
+        0 <= args.single_source_rank < args.num_processes
     ):
-        parser.error("--single-active-rank must be in [0, --num-processes - 1]")
+        parser.error("--single-source-rank must be in [0, --num-processes - 1]")
     if not 1 <= args.num_topk <= min(args.num_experts, 16):
         parser.error("--num-topk must be in [1, min(--num-experts, 16)]")
     if not 1 <= args.num_tokens <= 256:
         parser.error("--num-tokens must be in [1, 256]")
-    if args.single_active_rank is not None and args.num_token_jitter > 0:
-        parser.error("--single-active-rank cannot be combined with --num-token-jitter")
+    if args.single_source_rank is not None and args.num_token_jitter > 0:
+        parser.error("--single-source-rank cannot be combined with --num-token-jitter")
     if not 512 <= args.hidden <= 8192:
         parser.error("--hidden must be in [512, 8192]")
     if not 1024 <= gmm1_hidden <= 7168 or gmm1_hidden % 1024 != 0:
@@ -2207,6 +2207,12 @@ def parse_args(argv=None):
         type=int,
         default=-1,
         help="If >=0, drop this specific top-k column (set its fused expert ID to -1).",
+    )
+    parser.add_argument(
+        "--dst-ranks",
+        "--active-ranks",
+        type=parse_destination_ranks,
+        help="Comma-separated destination ranks eligible for routing. Repeated ranks count once.",
     )
     if platform != "a5":
         add_a3_arguments(parser.add_argument_group("A3 INT8 options"))

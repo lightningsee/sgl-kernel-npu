@@ -58,9 +58,9 @@ if [[ $platform == a3 ]]; then
     run_case 'A3 fixed-column route drop' "$fused_test" "${a3_args[@]}" \
         --num-tokens 48 --topk-drop-col 3
     run_case 'A3 single destination rank top-k=1' "$fused_test" "${a3_args[@]}" \
-        --num-tokens 48 --num-topk 1 --active-ranks 1
+        --num-tokens 48 --num-topk 1 --dst-ranks 1
     run_case 'A3 distinct experts on selected destination ranks' "$fused_test" "${a3_args[@]}" \
-        --num-tokens 48 --num-topk 4 --active-ranks 0,0,2
+        --num-tokens 48 --num-topk 4 --dst-ranks 0,0,2
     run_case 'A3 uneven token counts' "$fused_test" "${a3_args[@]}" \
         --num-tokens 32 --num-token-jitter 5
     run_case 'A3 total random drop with a fixed column' "$fused_test" "${a3_args[@]}" \
@@ -72,8 +72,10 @@ else
         --quant fp8_e4m3 --num-tokens 32 --num-experts 32 --num-topk 2 --topk-drop-col 0
     run_case 'A5 MXFP8 E5M2 top-k=1' "$fused_test" "${a5_args[@]}" \
         --quant fp8_e5m2 --num-tokens 2 --num-experts 32 --num-topk 1
-    run_case 'A5 single active source rank' "$fused_test" "${a5_args[@]}" \
-        --quant fp8_e4m3 --num-experts 32 --num-topk 8 --single-active-rank 1
+    run_case 'A5 single source rank' "$fused_test" "${a5_args[@]}" \
+        --quant fp8_e4m3 --num-experts 32 --num-topk 8 --single-source-rank 1
+    run_case 'A5 selected destination ranks' "$fused_test" "${a5_args[@]}" \
+        --quant fp8_e4m3 --num-experts 32 --num-topk 4 --dst-ranks 1,3
     run_case 'A5 uneven token counts' "$fused_test" "${a5_args[@]}" \
         --quant fp8_e4m3 --num-experts 32 --num-topk 8 --num-token-jitter 5
     run_case 'A5 MXFP4' "$fused_test" "${a5_args[@]}" --quant fp4_e2m1
